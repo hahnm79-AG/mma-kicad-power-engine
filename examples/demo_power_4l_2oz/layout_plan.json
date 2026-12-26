@@ -1,0 +1,25 @@
+{
+  "board_name": "demo_power_4l_2oz",
+  "dimensions_mm": [100.0, 80.0],
+  "layers": 4,
+  "copper_oz": 2.0,
+  "stackup": {
+    "F.Cu": "Signals + SMD",
+    "In1.Cu": "GND Plane (type power)",
+    "In2.Cu": "Power 24V/30A Plane (type power)",
+    "B.Cu": "Signals + 1.20mm Locked Heavy-Copper Backbone"
+  },
+  "blocks": {
+    "J1": {"role": "24V Power Input", "x_mm": 15.0, "y_mm": 40.0},
+    "D1": {"role": "TVS Load Dump Protection", "x_mm": 28.0, "y_mm": 40.0},
+    "K1": {"role": "30A Load Relay", "x_mm": 50.0, "y_mm": 25.0},
+    "U1": {"role": "Generic 32-bit MCU", "x_mm": 55.0, "y_mm": 55.0},
+    "U2": {"role": "Generic CAN Transceiver", "x_mm": 78.0, "y_mm": 55.0},
+    "J2": {"role": "Generic CAN Bus Connector", "x_mm": 90.0, "y_mm": 55.0}
+  },
+  "ipc_floors_mm": {
+    "GND": 0.22,
+    "Power_LV": 0.26,
+    "Power_HV": 0.52
+  }
+}

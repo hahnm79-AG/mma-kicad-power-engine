@@ -1,0 +1,78 @@
+kibot:
+  version: 1
+
+preflight:
+  check_zone_fills: true
+  run_drc: true
+  ignore_unconnected: false
+
+outputs:
+  - name: gerbers_jlcpcb_pcbway
+    comment: "RS-274X Gerbers for 4-layer 2oz industrial fabrication"
+    type: gerber
+    dir: gerbers
+    options:
+      use_aux_axis_as_origin: false
+      plot_footprint_refs: true
+      plot_footprint_values: false
+      exclude_edge_layer: true
+      subtract_mask_from_silk: true
+    layers:
+      - F.Cu
+      - In1.Cu
+      - In2.Cu
+      - B.Cu
+      - F.Paste
+      - B.Paste
+      - F.SilkS
+      - B.SilkS
+      - F.Mask
+      - B.Mask
+      - Edge.Cuts
+
+  - name: excellon_drill
+    comment: "Excellon drill files (PTH + NPTH)"
+    type: excellon
+    dir: gerbers
+    options:
+      metric_units: true
+      pth_and_npth_single_file: false
+      minimal_header: false
+
+  - name: cpl_position
+    comment: "Pick-and-place CPL CSV"
+    type: position
+    dir: assembly
+    options:
+      format: CSV
+      units: millimeters
+      separate_files_for_front_and_back: false
+
+  - name: bom_csv
+    comment: "Production BOM CSV"
+    type: bom
+    dir: assembly
+    options:
+      format: CSV
+
+  - name: ibom_html
+    comment: "Interactive HTML BOM"
+    type: ibom
+    dir: assembly
+    options:
+      dark_mode: true
+
+  - name: step_3d
+    comment: "3D STEP assembly"
+    type: step
+    dir: 3d
+
+  - name: render_3d_top
+    comment: "High-res 3D top render"
+    type: render_3d
+    dir: 3d
+    options:
+      ray_tracing: true
+      width: 1920
+      height: 1080
+      view: top
