@@ -54,7 +54,7 @@ def test_inject_smd_via_keepouts_exempts_thermal_pad(tmp_path: Path) -> None:
     patched, count = inject_smd_via_keepouts(SAMPLE_DSN, pcb)
     # 2 signal SMD pads get keepouts; EP thermal pad is exempt
     assert count == 2
-    assert patched.count("(keepout (type via)") == 2
+    assert patched.count("(via_keepout") == 2
 
 
 def test_patch_dsn_file_with_pcb_path(tmp_path: Path) -> None:
@@ -68,7 +68,7 @@ def test_patch_dsn_file_with_pcb_path(tmp_path: Path) -> None:
     assert report.smd_via_keepouts == 2
     content = dsn.read_text(encoding="utf-8")
     assert "(via_at_smd off)" in content
-    assert "(keepout (type via)" in content
+    assert "(via_keepout" in content
 
 
 def test_plan_smd_dogbone_fanout_class3(tmp_path: Path) -> None:

@@ -207,7 +207,7 @@ def inject_smd_via_keepouts(
                 y1 = (py - hy) * scale
                 y2 = (py + hy) * scale
             keepout_lines.append(
-                f"    (keepout (type via) (rect signal {x1:.3f} {y1:.3f} {x2:.3f} {y2:.3f}))"
+                f"    (via_keepout (rect signal {x1:.3f} {y1:.3f} {x2:.3f} {y2:.3f}))"
             )
 
     if not keepout_lines:

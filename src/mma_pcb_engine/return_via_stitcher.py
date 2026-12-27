@@ -157,7 +157,11 @@ def stitch_return_vias(
         prefixes = DEFAULT_CRITICAL_PREFIXES
 
     gnd_net_id = _find_gnd_net_id(id_to_net, gnd_net_name=gnd_net_name)
-    if gnd_net_id is None:
+    if gnd_net_id is not None:
+        gnd_net_expr = f"(net {gnd_net_id})"
+    elif f'(net "{gnd_net_name}")' in text or f"(net {gnd_net_name})" in text:
+        gnd_net_expr = f'(net "{gnd_net_name}")'
+    else:
         return ReturnViaStitchReport(0, 0, 0, 0, ())
 
     edges, holes, footprints, vias, _fids, _sm = _parse_pcb_geometry(src, 2.5)
@@ -282,7 +286,7 @@ def stitch_return_vias(
             (
                 f'  (via (at {sv.x:.4f} {sv.y:.4f}) (size {sv.size_mm:.3f}) '
                 f'(drill {sv.drill_mm:.3f}) (layers "F.Cu" "B.Cu") '
-                f'(net {gnd_net_id}) (uuid "{uuid.uuid4()}"))'
+                f'{gnd_net_expr} (uuid "{uuid.uuid4()}"))'
             )
             for sv in inserted
         ]
