@@ -1,0 +1,104 @@
+# Mission Profile: Aerospace / Avionics DAL-A
+# Standards: DO-254, IPC-6012FS, NASA EEE-INST-002, IEC 60664-1 Altitude
+
+profile_id: aerospace_dal_a
+name: "Aerospace / Avionics DAL-A (DO-254 / IPC-6012FS / EEE-INST-002)"
+ipc_class: 3
+standards:
+  - "DO-254 DAL-A"
+  - "IPC-6012FS"
+  - "NASA EEE-INST-002"
+  - "IPC-2152"
+  - "IEC 60664-1"
+
+stages:
+  proto:
+    erc_drc_allow_warnings: true
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: false
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+  evt:
+    erc_drc_allow_warnings: false
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: true
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+  dvt:
+    erc_drc_allow_warnings: false
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: true
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+  pvt:
+    erc_drc_allow_warnings: false
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: true
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+
+ipc2152:
+  max_temp_rise_c: 15.0
+  default_copper_oz: 2.0
+  max_ir_drop_pct: 1.0
+  ambient_temp_max_c: 85.0
+
+derating:
+  mlcc_voltage_max_ratio: 0.50
+  electrolytic_voltage_max_ratio: 0.50
+  resistor_power_max_ratio: 0.50
+  mosfet_vds_max_ratio: 0.60
+  junction_temp_max_c: 100.0
+  junction_temp_margin_c: 40.0
+  mcu_vdd_v: 3.3
+  mcu_pin_overvoltage_margin_v: 0.3
+  adc_resistor_tol_pct: 1.0
+  continuous_bus_max_v: 32.0
+  forbidden_dielectrics: ["Y5V", "Z5U", "X5R"]
+
+isolation:
+  nominal_bus_v: 28.0
+  load_dump_peak_v: 80.0
+  pollution_degree: 2
+  altitude_max_m: 15000.0
+  min_clearance_power_mm: 1.50
+  min_creepage_power_mm: 2.50
+
+dfx_tier1:
+  mlcc_min_package_keepout: "0603"
+  mlcc_edge_and_m3_keepout_mm: 5.0
+  mlcc_parallel_warn_mm: 7.0
+  mounting_hole_min_drill_mm: 2.5
+  tombstone_width_ratio_max: 2.0
+  allow_vippo: false
+  min_fiducials: 3
+  solder_mask_dam_min_um: 100.0
+  esd_zero_stub_max_mm: 1.0
+  return_via_stitch_max_mm: 1.5
+  annular_ring_ext_min_um: 50.0
+  annular_ring_int_min_um: 25.0
+  max_aspect_ratio: 8.0
+  critical_net_prefixes: ["CAN", "USB", "SPI", "CLK", "SCK", "PWM", "SWD", "ETH"]
+
+bom:
+  block_from_stage: "proto"
+  forbidden_markers:
+    - "VALIDAR_LCSC"
+    - "TBD"
+    - "TODO"
+    - "FIXME"
+  require_mpn: true
+  require_footprint: true
+  require_value: true

@@ -52,8 +52,7 @@ def export_step_and_renders(
         ],
         check=True,
         timeout=timeout_s,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
     )
 
@@ -83,8 +82,7 @@ def export_step_and_renders(
             ],
             check=True,
             timeout=timeout_s,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
         )
 

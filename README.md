@@ -19,7 +19,20 @@ Projetar placas de potência 4 camadas (`2 oz`) com autoroteamento tradicional c
 3. **Perda de NetClass (`Power_HV` / `Power_LV`)** quando pads de planos são removidos do ratsnest no `.dsn`.
 4. **Ilhas de cobre e pads órfãos** em trilhas de alta corrente (`B.Cu` / `In2.Cu`).
 
-O `mma-kicad-power-engine` resolve esses 4 gargalos com regras determinísticas e um **portão binário zero-tolerância (`ERC 0/0`, `DRC 0`, `unconnected 0`)**.
+O `mma-kicad-power-engine` (`v1.0.0`) resolve esses 4 gargalos com regras determinísticas, **9 Gates Fail-Closed (G1–G9)** e compatibilidade Windows/Linux:
+
+- **G1 (ERC/DRC/LVS):** KiCad `--severity-all --refill-zones --schematic-parity` + **LVS independente para SKiDL/code-first** (`.net` vs `.kicad_pcb` com 100% de paridade de pinos/nets).
+- **G2 (BOM/Supply Chain):** Bloqueio de placeholders (`VALIDAR_LCSC`, `TBD`) e campos obrigatórios de MPN/Footprint.
+- **G3 (Física IPC-2152):** Verificação determinística de largura de trilha vs corrente e $\Delta T$ em cobre pesado (`2 oz`).
+- **G4 (Netlist Linter):** Detecção de back-powering (12 V → 3,3 V), pinos flutuantes e conflitos de domínio.
+- **G5 (Apple/Tier-1 DfX):** Estresse mecânico em MLCCs perto de bordas/furos M3, bloqueio VIPPO (IPC-4761 Type VII), anel anular Classe 3 e fiduciais.
+- **G6 (EMC/ESD/Isolamento):** ESD Zero-Stub, via stitching de retorno e moats de isolação galvânica.
+- **G7 (Derating NASA EEE-INST-002):** Derating de tensão/potência/temperatura por perfil de missão (`agro_automotive_class3`, `industrial_class2`, `aerospace_dal_a`, `medical_iec60601`).
+- **G8 (PVT/SPICE 8 Cantos):** Análise de 8 cantos PVT com auto-detecção de `ngspice`/`LTspice` e fallback analítico fail-closed.
+- **G9 (SI/Impedância/EM):** Impedância diferencial (Hammerstad-Jensen / IPC-2141 para CAN 120 Ω / USB 90 Ω), length skew e gancho opcional `gerber2ems`/`openEMS`.
+- **Codegen C/C++ (`mma-pcb codegen-c`):** Gera `board_pins_generated.h` + `MMA_VERIFY_HW_CONTRACT_HASH` (`static_assert` SHA-256).
+- **Placa do Zero (`mma-pcb build-from-spec`):** Gera `.net` + `.kicad_pcb` a partir de YAML declarativo com auto-auditoria G1–G9.
+- **Diagnóstico (`mma-pcb doctor`):** Verifica `.venv`, `PyYAML` (automático via wheel), perfis YAML embutidos e binários EDA.
 
 ---
 
@@ -46,26 +59,43 @@ Incluímos uma placa sintética 100% original em `examples/demo_power_4l_2oz/` (
 
 ---
 
-## Início Rápido
+## Início Rápido (Instalação Limpa via `.venv` + `pip`)
 
-```bash
-pip install -e ".[dev]"
-pytest
+O `pip` instala automaticamente todas as dependências Python (`pyyaml>=6.0`) e os perfis YAML embutidos (`profiles/*.yaml`):
+
+```powershell
+# 1. Criar ambiente virtual isolado (recomendado)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 2. Instalar direto do GitHub (ou modo editável local: pip install -e ".[dev]")
+pip install git+https://github.com/MMA-Maquinas-Agricolas/mma-kicad-power-engine.git
+
+# 3. Diagnosticar ambiente, perfis YAML e binários externos
+python -m mma_pcb_engine doctor
 ```
 
-### Comandos CLI (`mma-pcb`)
+> **Dependências automáticas vs. binários externos:**
+> - **Automático via `pip`:** `PyYAML>=6.0` e todos os perfis de missão (`agro_automotive_class3`, `industrial_class2`, `aerospace_dal_a`, `medical_iec60601`).
+> - **Binário externo obrigatório para ERC/DRC/Render (Gate G1):** **KiCad 8/9/10** (`kicad-cli`, descoberto automaticamente em `C:\Program Files\KiCad\*\bin\kicad-cli.exe` no Windows ou via `PATH`).
+> - **Binários opcionais (apenas subcomando `fab`):** `kikit` e `kibot`.
+
+### Comandos CLI (`mma-pcb` ou `python -m mma_pcb_engine`)
 
 ```bash
-# 1. Executar pipeline completo em uma placa
-mma-pcb run examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb
+# 1. Diagnóstico do ambiente (imune a erro de PATH no Windows)
+python -m mma_pcb_engine doctor
 
-# 2. Rodar portão binário ERC/DRC zero-tolerância
+# 2. Auditoria Classe 3 somente-leitura (Gates G1 a G7 + contrato HW/FW SHA-256)
+python -m mma_pcb_engine audit --board-dir ./minha_placa --profile agro_automotive_class3 --stage dvt --out-dir ./audit_out
+
+# 3. Rodar portão binário ERC/DRC zero-tolerância
 mma-pcb gate examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb
 
-# 3. Exportar STEP + 3 vistas 1920x1080
+# 4. Exportar STEP + 3 vistas 1920x1080
 mma-pcb render examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb --out docs/assets
 
-# 4. Gerar pacote de fabricação (KiKit + KiBot)
+# 5. Gerar pacote de fabricação (KiKit + KiBot)
 mma-pcb fab examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb --out fab_out
 ```
 

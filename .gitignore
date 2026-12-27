@@ -5,8 +5,10 @@ __pycache__/
 dist/
 build/
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
+audit_out/
 *.dsn
 *.ses
 *.log

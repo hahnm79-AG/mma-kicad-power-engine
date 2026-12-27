@@ -1,0 +1,101 @@
+# Mission Profile: Industrial Class 2
+# Standards: IPC-6012 Class 2, IPC-2152, IPC-2221B
+
+profile_id: industrial_class2
+name: "Industrial Class 2 (General Automation)"
+ipc_class: 2
+standards:
+  - "IPC-6012 Class 2"
+  - "IPC-2152"
+  - "IPC-2221B"
+
+stages:
+  proto:
+    erc_drc_allow_warnings: true
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: false
+    ipc2152_block: false
+    dfx_block: false
+    netlist_linter_block: true
+    emc_esd_block: false
+    derating_block: false
+  evt:
+    erc_drc_allow_warnings: false
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: false
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+  dvt:
+    erc_drc_allow_warnings: false
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: true
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+  pvt:
+    erc_drc_allow_warnings: false
+    erc_drc_allow_exclusions: false
+    bom_block_placeholders: true
+    ipc2152_block: true
+    dfx_block: true
+    netlist_linter_block: true
+    emc_esd_block: true
+    derating_block: true
+
+ipc2152:
+  max_temp_rise_c: 25.0
+  default_copper_oz: 1.0
+  max_ir_drop_pct: 3.0
+  ambient_temp_max_c: 70.0
+
+derating:
+  mlcc_voltage_max_ratio: 0.75
+  electrolytic_voltage_max_ratio: 0.80
+  resistor_power_max_ratio: 0.70
+  mosfet_vds_max_ratio: 0.80
+  junction_temp_max_c: 115.0
+  junction_temp_margin_c: 15.0
+  mcu_vdd_v: 3.3
+  mcu_pin_overvoltage_margin_v: 0.3
+  adc_resistor_tol_pct: 1.0
+  continuous_bus_max_v: 26.0
+  forbidden_dielectrics: ["Y5V"]
+
+isolation:
+  nominal_bus_v: 24.0
+  load_dump_peak_v: 30.0
+  pollution_degree: 2
+  altitude_max_m: 2000.0
+  min_clearance_power_mm: 0.30
+  min_creepage_power_mm: 0.60
+
+dfx_tier1:
+  mlcc_min_package_keepout: "0805"
+  mlcc_edge_and_m3_keepout_mm: 2.0
+  mlcc_parallel_warn_mm: 4.0
+  mounting_hole_min_drill_mm: 2.5
+  tombstone_width_ratio_max: 3.0
+  allow_vippo: false
+  min_fiducials: 3
+  solder_mask_dam_min_um: 75.0
+  esd_zero_stub_max_mm: 2.0
+  return_via_stitch_max_mm: 2.0
+  annular_ring_ext_min_um: 50.0
+  annular_ring_int_min_um: 25.0
+  max_aspect_ratio: 10.0
+  critical_net_prefixes: ["CAN", "USB", "SPI", "CLK", "SCK", "PWM", "SWD", "ETH"]
+
+bom:
+  block_from_stage: "dvt"
+  forbidden_markers:
+    - "VALIDAR_LCSC"
+    - "TBD"
+    - "TODO"
+  require_mpn: true
+  require_footprint: true
+  require_value: true

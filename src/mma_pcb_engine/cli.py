@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
+import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from mma_pcb_engine import __version__
-from mma_pcb_engine.kicad_gate import run_kicad_gate
+from mma_pcb_engine.auditor import run_board_audit
+from mma_pcb_engine.em_si_gate import detect_em_binary
+from mma_pcb_engine.exit_codes import ExitCode
+from mma_pcb_engine.hw_contract_codegen import generate_c_header_from_contract
+from mma_pcb_engine.kicad_gate import find_kicad_cli, run_kicad_gate
 from mma_pcb_engine.memory_telemetry import suggest_profile_from_memory
+from mma_pcb_engine.profile_loader import (
+    ProfileValidationError,
+    list_available_profiles,
+    load_profile,
+)
 from mma_pcb_engine.render_3d import export_step_and_renders
+from mma_pcb_engine.spec_to_board import build_board_from_spec
+from mma_pcb_engine.spice_pvt_engine import detect_spice_binary
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,11 +40,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("pcb", type=Path, help="Path to .kicad_pcb file.")
     p_run.add_argument("--copper-oz", type=float, default=2.0, help="Copper weight in oz.")
     p_run.add_argument("--memory", type=Path, default=Path("memory/lessons_seed.jsonl"))
-    p_run.add_argument("--sch", type=Path, default=None, help="Optional .kicad_sch for ERC.")
+    p_run.add_argument("--sch", type=Path, default=None, help="Path to .kicad_sch for ERC.")
+    p_run.add_argument("--stage", type=str, default="evt", help="NPI stage: proto|evt|dvt|pvt.")
 
-    p_gate = sub.add_parser("gate", help="Run zero-tolerance ERC/DRC binary gate.")
+    p_gate = sub.add_parser("gate", help="Run fail-closed ERC/DRC/Parity binary gate.")
     p_gate.add_argument("pcb", type=Path, help="Path to .kicad_pcb file.")
-    p_gate.add_argument("--sch", type=Path, default=None, help="Optional .kicad_sch for ERC.")
+    p_gate.add_argument("--sch", type=Path, default=None, help="Path to .kicad_sch for ERC.")
+    p_gate.add_argument("--stage", type=str, default="evt", help="NPI stage: proto|evt|dvt|pvt.")
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="Run strictly read-only Wave P0 audit on an existing KiCad board directory.",
+    )
+    p_audit.add_argument("--board-dir", type=Path, required=True, help="Board directory (read-only).")
+    p_audit.add_argument(
+        "--profile",
+        type=str,
+        default="agro_automotive_class3",
+        help="Mission profile name or YAML path.",
+    )
+    p_audit.add_argument(
+        "--stage",
+        type=str,
+        default="evt",
+        help="NPI stage: proto|evt|dvt|pvt.",
+    )
+    p_audit.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory for audit_report.json, audit_report.md, and hardware_pin_contract.json.",
+    )
+    p_audit.add_argument(
+        "--current-map",
+        type=Path,
+        default=None,
+        help="Optional JSON file mapping net names to declared current in Amperes.",
+    )
+    p_audit.add_argument(
+        "--op-spec",
+        type=Path,
+        default=None,
+        help="Optional JSON file with operating voltages, Tj dissipations, and ADC dividers.",
+    )
 
     p_render = sub.add_parser("render", help="Export .STEP + 3 high-res 1920x1080 PNG renders.")
     p_render.add_argument("pcb", type=Path, help="Path to .kicad_pcb file.")
@@ -43,17 +94,195 @@ def build_parser() -> argparse.ArgumentParser:
     p_fab.add_argument("--out", type=Path, default=Path("fab_out"))
     p_fab.add_argument("--dry-run", action="store_true", help="Print planned fab commands only.")
 
+    p_codegen = sub.add_parser(
+        "codegen-c",
+        help="Generate deterministic C/C++ header with SHA-256 parity guard from hardware_pin_contract.json.",
+    )
+    p_codegen.add_argument("--contract", type=Path, required=True, help="Path to hardware_pin_contract.json.")
+    p_codegen.add_argument("--out", type=Path, required=True, help="Output path for board_pins_generated.h.")
+    p_codegen.add_argument(
+        "--target",
+        type=str,
+        default="generic",
+        choices=("esp32", "stm32", "generic"),
+        help="Target MCU family.",
+    )
+
+    p_spec = sub.add_parser(
+        "build-from-spec",
+        help="Generate a KiCad board (.net + .kicad_pcb) from declarative YAML spec and run G1-G9 audit.",
+    )
+    p_spec.add_argument("--spec", type=Path, required=True, help="Path to board_spec.yaml.")
+    p_spec.add_argument("--out", type=Path, required=True, help="Output board directory.")
+    p_spec.add_argument("--stage", type=str, default="evt", help="NPI stage: proto|evt|dvt|pvt.")
+
+    sub.add_parser(
+        "doctor",
+        help="Check Python environment, pip dependencies, YAML profiles, and external EDA binaries.",
+    )
+
     return parser
+
+
+def run_doctor() -> tuple[dict[str, object], int]:
+    """Inspect runtime dependencies, bundled profiles, and external binaries."""
+    py_ok = sys.version_info >= (3, 10)
+    try:
+        pyyaml_ver = importlib.metadata.version("PyYAML")
+        pyyaml_ok = True
+    except importlib.metadata.PackageNotFoundError:
+        pyyaml_ver = None
+        pyyaml_ok = False
+
+    profiles_status: dict[str, str] = {}
+    for stem in list_available_profiles():
+        try:
+            load_profile(stem)
+            profiles_status[stem] = "OK"
+        except ProfileValidationError as exc:
+            profiles_status[stem] = f"ERROR: {exc}"
+
+    profiles_ok = bool(profiles_status) and all(v == "OK" for v in profiles_status.values())
+
+    try:
+        kicad_path = find_kicad_cli()
+    except FileNotFoundError:
+        kicad_path = None
+
+    kikit_path = shutil.which("kikit")
+    kibot_path = shutil.which("kibot")
+    spice_backend, spice_path = detect_spice_binary()
+    em_backend, em_path = detect_em_binary()
+
+    report: dict[str, object] = {
+        "engine_version": __version__,
+        "python": {
+            "version": sys.version.split()[0],
+            "executable": sys.executable,
+            "ok": py_ok,
+        },
+        "pip_dependencies_automatic": {
+            "PyYAML": {"installed": pyyaml_ok, "version": pyyaml_ver},
+        },
+        "bundled_profiles": {
+            "count": len(profiles_status),
+            "ok": profiles_ok,
+            "profiles": profiles_status,
+        },
+        "external_binaries": {
+            "kicad-cli": {
+                "found": kicad_path is not None,
+                "path": kicad_path,
+                "required_for": "gate, audit (G1 ERC/DRC), render",
+            },
+            "kikit": {
+                "found": kikit_path is not None,
+                "path": kikit_path,
+                "required_for": "fab panelization (optional)",
+            },
+            "kibot": {
+                "found": kibot_path is not None,
+                "path": kibot_path,
+                "required_for": "fab gerber/BOM automation (optional)",
+            },
+            "spice": {
+                "found": spice_path is not None,
+                "backend": spice_backend,
+                "path": spice_path,
+                "required_for": "G8 SPICE corner simulation (fallback: analytical_8corner)",
+            },
+            "openems_gerber2ems": {
+                "found": em_path is not None,
+                "backend": em_backend,
+                "path": em_path,
+                "required_for": "G9 3D EM simulation (fallback: analytical_ipc2141)",
+            },
+        },
+    }
+    core_ok = py_ok and pyyaml_ok and profiles_ok
+    report["status"] = "OK" if core_ok else "ERROR"
+    return report, (int(ExitCode.PASS) if core_ok else 1)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "codegen-c":
+        res = generate_c_header_from_contract(args.contract, args.out, target=args.target)
+        print(
+            json.dumps(
+                {
+                    "header_path": res.header_path,
+                    "sha256_path": res.sha256_path,
+                    "contract_sha256": res.contract_sha256,
+                    "board_name": res.board_name,
+                    "target": res.target,
+                    "pin_count": res.pin_count,
+                },
+                indent=2,
+            )
+        )
+        return int(ExitCode.PASS)
+
+    if args.command == "build-from-spec":
+        res = build_board_from_spec(args.spec, args.out, stage=args.stage)
+        print(
+            json.dumps(
+                {
+                    "board_name": res.board_name,
+                    "out_dir": res.out_dir,
+                    "pcb_path": res.pcb_path,
+                    "net_path": res.net_path,
+                    "audit_verdict": res.audit_verdict,
+                    "exit_code": int(res.exit_code),
+                    "trace_widths_mm": res.trace_widths_mm,
+                },
+                indent=2,
+            )
+        )
+        return int(res.exit_code)
+
+    if args.command == "doctor":
+        report, code = run_doctor()
+        print(json.dumps(report, indent=2))
+        return code
+
     if args.command == "gate":
-        report = run_kicad_gate(args.pcb, sch_path=args.sch)
+        report = run_kicad_gate(args.pcb, sch_path=args.sch, stage=args.stage)
         print(report.summary)
-        return 0 if report.passed else 2
+        return int(report.exit_code)
+
+    if args.command == "audit":
+        try:
+            result = run_board_audit(
+                args.board_dir,
+                profile_name=args.profile,
+                stage=args.stage,
+                out_dir=args.out_dir,
+                current_map_path=args.current_map,
+                op_spec_path=args.op_spec,
+            )
+        except ProfileValidationError as exc:
+            print(f"[FAIL] {exc}")
+            return int(ExitCode.ERR_INVALID_PROFILE_OR_STAGE)
+
+        print(
+            json.dumps(
+                {
+                    "verdict": result.verdict,
+                    "exit_code": int(result.exit_code),
+                    "exit_code_name": result.exit_code.name,
+                    "readiness_score": result.readiness_score,
+                    "findings_count": len(result.findings),
+                    "report_json": result.report_json_path,
+                    "report_md": result.report_md_path,
+                    "hw_contract": result.hw_contract_path,
+                },
+                indent=2,
+            )
+        )
+        return int(result.exit_code)
 
     if args.command == "render":
         bundle = export_step_and_renders(args.pcb, args.out, prefix=args.prefix)
@@ -68,13 +297,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 indent=2,
             )
         )
-        return 0
+        return int(ExitCode.PASS)
 
     if args.command == "run":
         profile = suggest_profile_from_memory(args.memory, copper_oz=args.copper_oz)
-        report = run_kicad_gate(args.pcb, sch_path=args.sch)
+        report = run_kicad_gate(args.pcb, sch_path=args.sch, stage=args.stage)
         print(json.dumps({"profile": profile, "gate": report.summary}, indent=2))
-        return 0 if report.passed else 2
+        return int(report.exit_code)
 
     if args.command == "fab":
         fab_script = Path(__file__).resolve().parents[2] / "manufacturing" / "run_fab_pipeline.py"

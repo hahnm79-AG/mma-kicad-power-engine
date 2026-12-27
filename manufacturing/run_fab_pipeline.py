@@ -1,15 +1,43 @@
-"""Orchestrate KiKit (2x2 panel) + KiBot (Gerbers/Drill/CPL/BOM/iBOM/STEP/3D)."""
+"""Orchestrate KiKit (2x2 panel) + KiBot (Gerbers/Drill/CPL/BOM/iBOM/STEP/3D) fail-closed."""
 
 from __future__ import annotations
 
 import argparse
 import shutil
 import subprocess
-import sys
 from pathlib import Path
+
+from mma_pcb_engine.exit_codes import ExitCode
+
+
+def _validate_fab_artifacts(out_dir: Path, panel_pcb: Path) -> list[str]:
+    """Verify required fabrication outputs exist and are non-empty (> 0 bytes)."""
+    missing: list[str] = []
+    if not panel_pcb.exists() or panel_pcb.stat().st_size == 0:
+        missing.append(f"panel_pcb:{panel_pcb.name}")
+
+    files = [p for p in out_dir.rglob("*") if p.is_file() and p.stat().st_size > 0]
+    suffixes = {p.suffix.lower() for p in files}
+    names_lower = [p.name.lower() for p in files]
+
+    has_gerber = bool(suffixes & {".gbr", ".gtl", ".gbl", ".gts", ".gbs", ".gm1", ".gko"})
+    has_drill = bool(suffixes & {".drl", ".xln"})
+    has_bom = any("bom" in name for name in names_lower)
+    has_cpl = any(k in name for name in names_lower for k in ("cpl", "pos", "placement"))
+
+    if not has_gerber:
+        missing.append("gerbers")
+    if not has_drill:
+        missing.append("excellon_drill")
+    if not has_bom:
+        missing.append("bom")
+    if not has_cpl:
+        missing.append("cpl_pos")
+    return missing
 
 
 def run_fab_pipeline(pcb_path: Path, out_dir: Path, dry_run: bool = False) -> int:
+    """Run KiKit + KiBot fabrication pipeline with strict fail-closed validation."""
     mfg_dir = Path(__file__).resolve().parent
     kikit_cfg = mfg_dir / "kikit_panel_4l.json"
     kibot_cfg = mfg_dir / "kibot_industrial_4l.yaml"
@@ -25,17 +53,26 @@ def run_fab_pipeline(pcb_path: Path, out_dir: Path, dry_run: bool = False) -> in
     if dry_run:
         for cmd in commands:
             print("[DRY-RUN]", " ".join(cmd))
-        return 0
+        return int(ExitCode.PASS)
 
     for cmd in commands:
         exe = cmd[0]
         if shutil.which(exe) is None:
-            print(f"[INFO] '{exe}' not installed in PATH. Planned command: {' '.join(cmd)}")
-            continue
+            print(f"[FAIL] Required fabrication tool '{exe}' not found in PATH.")
+            return int(ExitCode.ERR_ENV_OR_TOOL_MISSING)
+
+    for cmd in commands:
         res = subprocess.run(cmd, check=False)
         if res.returncode != 0:
-            return res.returncode
-    return 0
+            print(f"[FAIL] Fabrication command failed (rc={res.returncode}): {' '.join(cmd)}")
+            return int(ExitCode.FAIL_FABRICATION_PIPELINE)
+
+    missing = _validate_fab_artifacts(out_dir, panel_pcb)
+    if missing:
+        print(f"[FAIL] Missing or empty fabrication artifacts: {', '.join(missing)}")
+        return int(ExitCode.FAIL_FABRICATION_PIPELINE)
+
+    return int(ExitCode.PASS)
 
 
 def main() -> int:

@@ -4,9 +4,10 @@ duplicate SMD pad bridging, and chained locked B.Cu backbone routing.
 
 from __future__ import annotations
 
+import itertools
 import math
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Iterable, Sequence
 
 # Hard IPC/DFM floor in millimeters (never relax below these limits)
 IPC_CLEARANCE_FLOOR_MM: dict[str, float] = {
@@ -84,7 +85,7 @@ def find_duplicate_non_gnd_smd_bridges(
         if len(group) < 2:
             continue
         ordered = sorted(group, key=lambda p: (p.x_mm, p.y_mm))
-        for a, b in zip(ordered, ordered[1:]):
+        for a, b in itertools.pairwise(ordered):
             bridges.append(
                 BackboneSegment(
                     net=net,
