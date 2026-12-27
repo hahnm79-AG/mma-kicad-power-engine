@@ -6,9 +6,12 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mma_pcb_engine.kicad_net_syntax import build_net_id_map, resolve_net_name
-from mma_pcb_engine.profile_loader import MissionProfile
+
+if TYPE_CHECKING:
+    from mma_pcb_engine.profile_loader import MissionProfile
 
 _PKG_ORDER = {"0201": 1, "0402": 2, "0603": 3, "0805": 4, "1206": 5, "1210": 6, "1812": 7, "2220": 8}
 
@@ -244,7 +247,7 @@ def _thermal_pad_indices(fp: _FootprintGeom) -> set[int]:
     areas = [pw * ph for _x, _y, pw, ph, _n, _num in pads]
     max_area = max(areas)
 
-    for idx, (_px, _py, pw, ph, _net, num) in enumerate(pads):
+    for idx, (_px, _py, _pw, _ph, _net, num) in enumerate(pads):
         if num.strip().upper() in _THERMAL_PAD_NAMES:
             exempt.add(idx)
 
