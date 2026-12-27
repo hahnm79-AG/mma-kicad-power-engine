@@ -14,11 +14,26 @@ from mma_pcb_engine.em_si_gate import run_em_si_gate
 from mma_pcb_engine.emc_esd_gate import run_emc_esd_gate
 from mma_pcb_engine.exit_codes import ExitCode
 from mma_pcb_engine.hw_contract import export_hardware_pin_contract
-from mma_pcb_engine.ipc2152 import TraceCheckResult, audit_ipc2152_pcb
+from mma_pcb_engine.ipc2152 import (
+    TraceCheckResult,
+    audit_ipc2152_pcb,
+    extract_pcb_net_min_widths_mm,
+)
 from mma_pcb_engine.kicad_gate import GateReport, run_kicad_gate
-from mma_pcb_engine.netlist_linter import lint_netlist, parse_kicad_pcb_to_netlist
+from mma_pcb_engine.netlist_linter import (
+    infer_net_voltage_v,
+    lint_netlist,
+    parse_kicad_pcb_to_netlist,
+)
 from mma_pcb_engine.profile_loader import MissionProfile, load_profile, validate_stage
 from mma_pcb_engine.spice_pvt_engine import run_spice_pvt_gate
+
+_MANDATORY_COVERAGE_GATES: tuple[str, ...] = (
+    "G3_PHYSICS_IPC2152",
+    "G4_NETLIST_LINTER",
+    "G5_DFX_YIELD_MECHANICAL",
+    "G7_DERATING_PVT",
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +63,7 @@ class AuditResult:
     readiness_score: int
     findings: tuple[AuditFinding, ...]
     gate_g1: dict[str, Any]
+    gate_coverage: dict[str, dict[str, Any]]
     ipc2152_checks: tuple[dict[str, Any], ...]
     report_json_path: str
     report_md_path: str
@@ -199,6 +215,23 @@ def _render_markdown_report(result: AuditResult) -> str:
         f"- **Schematic:** `{result.sch_path or 'MISSING'}`",
         f"- **Hardware Contract:** `{result.hw_contract_path}`",
         "",
+        "## Gate Coverage (Anti-Silent-Zero)",
+        "",
+        "A gate with `items_checked = 0` has proved nothing. Zero violations is only",
+        "evidence of compliance when the item count below is greater than zero.",
+        "",
+        "| Gate | items_checked | Coverage Details |",
+        "| :--- | ---: | :--- |",
+    ]
+    for gate_name in sorted(result.gate_coverage):
+        cov = result.gate_coverage[gate_name]
+        n = int(cov.get("items_checked", 0) or 0)
+        details = cov.get("coverage_details", {})
+        detail_txt = ", ".join(f"{k}={v}" for k, v in details.items()) or "-"
+        flag = "" if n > 0 else " **BLIND SPOT**"
+        lines.append(f"| `{gate_name}` | {n}{flag} | {detail_txt} |")
+    lines += [
+        "",
         "## Findings (P0 / P1 / P2)",
         "",
     ]
@@ -245,6 +278,7 @@ def run_board_audit(
     current_map: dict[str, float] | None = None,
     op_spec_path: str | Path | None = None,
     op_spec: dict[str, Any] | None = None,
+    reference_bom_paths: list[str | Path] | tuple[str | Path, ...] | None = None,
     kicad_cli: str | None = None,
 ) -> AuditResult:
     """Run strictly read-only Wave P0 audit on an existing KiCad board directory."""
@@ -261,6 +295,7 @@ def run_board_audit(
     pcb_path, sch_path, net_path = _discover_board_files(bdir)
     findings: list[AuditFinding] = []
     exit_code = ExitCode.PASS
+    coverage: dict[str, dict[str, Any]] = {}
 
     # Gate G1: KiCad ERC/DRC/Parity
     g1_report: GateReport | None = None
@@ -303,6 +338,25 @@ def run_board_audit(
                 )
             )
 
+    coverage["G1_ERC_DRC_PARITY"] = {
+        "items_checked": int(
+            (g1_dict.get("drc_violations") or 0)
+            + (g1_dict.get("drc_unconnected") or 0)
+            + (g1_dict.get("erc_errors") or 0)
+            + (g1_dict.get("erc_warnings") or 0)
+            + (g1_dict.get("drc_warnings") or 0)
+        )
+        if pcb_path is not None
+        else 0,
+        "coverage_details": {
+            "pcb_present": pcb_path is not None,
+            "schematic_present": sch_path is not None,
+            "netlist_present": net_path is not None,
+            "lvs_mode": g1_dict.get("lvs_mode"),
+            "ran": pcb_path is not None,
+        },
+    }
+
     # Gate G2: BOM / Supply Chain
     bom_findings = audit_bom_supply_chain(
         bdir,
@@ -310,6 +364,18 @@ def run_board_audit(
         blocking=policy.bom_block_placeholders,
     )
     findings.extend(bom_findings)
+    _bom_files_scanned = [
+        q
+        for q in sorted(bdir.rglob("*"))
+        if q.is_file() and q.suffix.lower() in (".csv", ".json") and "bom" in q.name.lower()
+    ]
+    coverage["G2_BOM_SUPPLY_CHAIN"] = {
+        "items_checked": len(_bom_files_scanned) + len(sorted(bdir.glob("*.kicad_sch"))),
+        "coverage_details": {
+            "bom_files": [q.name for q in _bom_files_scanned],
+            "schematics": [q.name for q in sorted(bdir.glob("*.kicad_sch"))],
+        },
+    }
     if any(f.blocking for f in bom_findings) and exit_code == ExitCode.PASS:
         exit_code = ExitCode.FAIL_BOM_SUPPLY_CHAIN
 
@@ -324,6 +390,9 @@ def run_board_audit(
             merged_currents[str(k)] = float(v)
 
     ipc_results: list[TraceCheckResult] = []
+    _routed_nets: dict[str, tuple[float, str]] = {}
+    if pcb_path is not None:
+        _routed_nets = extract_pcb_net_min_widths_mm(pcb_path)
     if pcb_path is not None and merged_currents:
         ipc_results = audit_ipc2152_pcb(
             pcb_path,
@@ -333,6 +402,28 @@ def run_board_audit(
         )
         for chk in ipc_results:
             if not chk.passed:
+                # A plane-fed net spreads current through its pour: the narrowest routed
+                # stub is a branch tap, not the ampacity bottleneck. Report it for manual
+                # neck review instead of asserting a thermal failure that is not real.
+                if chk.plane_fed:
+                    findings.append(
+                        AuditFinding(
+                            severity="P1",
+                            gate="G3_PHYSICS_IPC2152",
+                            code="IPC2152_PLANE_NECK_REVIEW",
+                            message=(
+                                f"Plane-fed net '{chk.net_name}' ({chk.layer}) carries "
+                                f"{chk.current_a} A and has a routed stub as narrow as "
+                                f"{chk.actual_width_mm} mm (trace-only ampacity would need "
+                                f"{chk.min_required_width_mm} mm). Verify the pour neck and "
+                                f"via count feeding this net."
+                            ),
+                            standard="IPC-2152 Current-Carrying Capacity (plane-fed review)",
+                            blocking=False,
+                            location=chk.net_name,
+                        )
+                    )
+                    continue
                 sev = "P0" if policy.ipc2152_block else "P1"
                 findings.append(
                     AuditFinding(
@@ -352,6 +443,19 @@ def run_board_audit(
                 if policy.ipc2152_block and exit_code == ExitCode.PASS:
                     exit_code = ExitCode.FAIL_PHYSICS_IPC2152
 
+    _map_upper = {str(k).upper() for k in merged_currents}
+    _routed_upper = {k.upper() for k in _routed_nets}
+    coverage["G3_PHYSICS_IPC2152"] = {
+        "items_checked": len(ipc_results),
+        "coverage_details": {
+            "routed_nets_in_pcb": len(_routed_nets),
+            "nets_declared_in_current_map": len(merged_currents),
+            "nets_matched": len(_map_upper & _routed_upper),
+            "nets_in_map_not_routed": sorted(_map_upper - _routed_upper)[:20],
+            "current_map_supplied": bool(merged_currents),
+        },
+    }
+
     # Gate G4: Netlist Linter (Domain 15)
     if pcb_path is not None:
         netlist_model = parse_kicad_pcb_to_netlist(pcb_path)
@@ -368,12 +472,22 @@ def run_board_audit(
                     location=gf.location,
                 )
             )
+        coverage["G4_NETLIST_LINTER"] = {
+            "items_checked": len(netlist_model.nets) + len(netlist_model.components),
+            "coverage_details": {
+                "nets_parsed": len(netlist_model.nets),
+                "components_parsed": len(netlist_model.components),
+                "pin_connections": sum(len(v) for v in netlist_model.nets.values()),
+            },
+        }
         if any(gf.blocking for gf in g4_findings) and exit_code == ExitCode.PASS:
             exit_code = ExitCode.FAIL_NETLIST_LINTER
 
     # Gate G5: DfX Manufacturing Yield & MLCC Stress (Domain 16)
     if pcb_path is not None:
-        g5_findings = run_dfx_yield_gate(pcb_path, profile, stage=stage_norm)
+        g5_cov: dict[str, Any] = {}
+        g5_findings = run_dfx_yield_gate(pcb_path, profile, stage=stage_norm, coverage=g5_cov)
+        coverage["G5_DFX_YIELD_MECHANICAL"] = g5_cov
         for df in g5_findings:
             findings.append(
                 AuditFinding(
@@ -391,7 +505,9 @@ def run_board_audit(
 
     # Gate G6: EMC, ESD Zero-Stub, Return Via Stitching & Isolation (Domains 4 & 17)
     if pcb_path is not None:
-        g6_findings = run_emc_esd_gate(pcb_path, profile, stage=stage_norm)
+        g6_cov: dict[str, Any] = {}
+        g6_findings = run_emc_esd_gate(pcb_path, profile, stage=stage_norm, coverage=g6_cov)
+        coverage["G6_EMC_ESD_ISOLATION"] = g6_cov
         for ef in g6_findings:
             findings.append(
                 AuditFinding(
@@ -413,7 +529,34 @@ def run_board_audit(
         merged_op_spec.update(json.loads(Path(op_spec_path).read_text(encoding="utf-8-sig")))
     if op_spec:
         merged_op_spec.update(op_spec)
-    g7_findings = run_derating_gate(bdir, profile, stage=stage_norm, op_spec=merged_op_spec or None)
+    g7_cov: dict[str, Any] = {}
+    _pcb_components: dict[str, tuple[str, str]] = {}
+    _rail_voltage: dict[str, float] = {}
+    if pcb_path is not None:
+        _model = parse_kicad_pcb_to_netlist(pcb_path)
+        _pcb_components = {
+            ref: (c.value, c.footprint) for ref, c in _model.components.items()
+        }
+        # Resolve each part's true operating rail from the nets it actually touches,
+        # so a 16 V cap on 3V3 is not derated against the 12 V bus.
+        for net_name, pins in _model.nets.items():
+            v = infer_net_voltage_v(net_name)
+            if v is None:
+                continue
+            for pin in pins:
+                if v > _rail_voltage.get(pin.ref, 0.0):
+                    _rail_voltage[pin.ref] = v
+    g7_findings = run_derating_gate(
+        bdir,
+        profile,
+        stage=stage_norm,
+        op_spec=merged_op_spec or None,
+        reference_bom_paths=[Path(q) for q in (reference_bom_paths or [])],
+        pcb_components=_pcb_components,
+        component_rail_voltage=_rail_voltage,
+        coverage=g7_cov,
+    )
+    coverage["G7_DERATING_PVT"] = g7_cov
     for drf in g7_findings:
         findings.append(
             AuditFinding(
@@ -431,6 +574,17 @@ def run_board_audit(
 
     # Gate G8: 8-Corner PVT & SPICE Verification
     g8_summary = run_spice_pvt_gate(profile, stage=stage_norm, op_spec=merged_op_spec or None)
+    coverage["G8_SPICE_PVT"] = {
+        "items_checked": int(g8_summary.corners_evaluated),
+        "coverage_details": {
+            "solver_backend": g8_summary.solver_backend,
+            "spice_binary": g8_summary.spice_binary,
+            "corners_evaluated": int(g8_summary.corners_evaluated),
+            "op_spec_supplied": bool(merged_op_spec),
+            "adc_dividers_in_spec": len((merged_op_spec or {}).get("adc_dividers", [])),
+            "mosfets_in_spec": len((merged_op_spec or {}).get("mosfets", [])),
+        },
+    }
     for pf in g8_summary.findings:
         findings.append(
             AuditFinding(
@@ -449,6 +603,14 @@ def run_board_audit(
     # Gate G9: SI / Differential Impedance & EM Hook
     if pcb_path is not None:
         g9_summary = run_em_si_gate(pcb_path, profile, stage=stage_norm)
+        coverage["G9_EM_SI_IMPEDANCE"] = {
+            "items_checked": int(g9_summary.pairs_checked),
+            "coverage_details": {
+                "em_solver_backend": g9_summary.em_solver_backend,
+                "em_binary": g9_summary.em_binary,
+                "diff_pairs_checked": int(g9_summary.pairs_checked),
+            },
+        }
         for sf in g9_summary.findings:
             findings.append(
                 AuditFinding(
@@ -463,6 +625,36 @@ def run_board_audit(
             )
         if any(sf.blocking for sf in g9_summary.findings) and exit_code == ExitCode.PASS:
             exit_code = ExitCode.FAIL_EM_SI_IMPEDANCE
+
+    # Fail-closed guard against silent zeros: a gate that reports no violations while
+    # having inspected nothing is a blind spot, never a pass. Only raised when the board
+    # actually holds something to inspect.
+    _board_has_content = bool(_pcb_components) or bool(_routed_nets)
+    if _board_has_content:
+        for gate_name in _MANDATORY_COVERAGE_GATES:
+            cov = coverage.get(gate_name) or {}
+            if int(cov.get("items_checked", 0) or 0) > 0:
+                continue
+            findings.append(
+                AuditFinding(
+                    severity="P0",
+                    gate=gate_name,
+                    code="AUDIT_BLIND_SPOT",
+                    message=(
+                        f"Gate {gate_name} inspected 0 items on a board holding "
+                        f"{len(_pcb_components)} components and {len(_routed_nets)} routed nets. "
+                        "A zero-violation result from this gate is NOT evidence of compliance — "
+                        "it is a parser or input-coverage failure and blocks release."
+                    ),
+                    standard="Anti-Silent-Zero Policy / fail-closed audit integrity",
+                    blocking=True,
+                    location="audit_coverage",
+                )
+            )
+        if any(
+            f.code == "AUDIT_BLIND_SPOT" for f in findings
+        ) and exit_code == ExitCode.PASS:
+            exit_code = ExitCode.FAIL_DRC_OR_PARITY
 
     # Export Hardware-Firmware Pin Contract (read-only)
     hw_contract_path = odir / "hardware_pin_contract.json"
@@ -494,6 +686,7 @@ def run_board_audit(
         readiness_score=readiness,
         findings=tuple(findings),
         gate_g1=g1_dict,
+        gate_coverage=coverage,
         ipc2152_checks=tuple(asdict(r) for r in ipc_results),
         report_json_path=str(report_json_path),
         report_md_path=str(report_md_path),

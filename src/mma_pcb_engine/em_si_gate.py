@@ -9,13 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mma_pcb_engine.kicad_net_syntax import (
+    build_net_id_map,
+    iter_sexpr_blocks,
+    resolve_net_name,
+)
 from mma_pcb_engine.profile_loader import MissionProfile
 
-_NET_DECL_RE = re.compile(r'\(net\s+(\d+)\s+"([^"]*)"\)')
-_SEG_LINE_RE = re.compile(
-    r"\(segment\s+\(start\s+([-\d.]+)\s+([-\d.]+)\)\s+\(end\s+([-\d.]+)\s+([-\d.]+)\)"
-    r"[^\n]*?\(width\s+([-\d.]+)\)[^\n]*?\(layer\s+\"([^\"]+)\"\)[^\n]*?\(net\s+(\d+)\)"
-)
+_START_RE = re.compile(r"\(start\s+([-\d.]+)\s+([-\d.]+)\)")
+_END_RE = re.compile(r"\(end\s+([-\d.]+)\s+([-\d.]+)\)")
+_WIDTH_RE = re.compile(r"\(width\s+([-\d.]+)\)")
+_LAYER_RE = re.compile(r'\(layer\s+"([^"]+)"\)')
 
 
 @dataclass(frozen=True)
@@ -79,22 +83,33 @@ def differential_zdiff_ohm(
 
 
 def _extract_net_segments(pcb_path: Path) -> dict[str, list[tuple[float, float, float, float, float, str]]]:
-    """Return net_name -> list of (x1, y1, x2, y2, width_mm, layer)."""
+    """Return net_name -> list of (x1, y1, x2, y2, width_mm, layer).
+
+    Parses balanced `(segment ...)` blocks so multi-line KiCad 10 output is read,
+    and accepts both legacy `(net 12)` and KiCad 10 `(net "NAME")` references.
+    """
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
-    net_id_to_name: dict[int, str] = {}
-    for m in _NET_DECL_RE.finditer(text):
-        net_id_to_name[int(m.group(1))] = m.group(2)
+    id_to_name = build_net_id_map(text)
 
     net_segs: dict[str, list[tuple[float, float, float, float, float, str]]] = {}
-    for m in _SEG_LINE_RE.finditer(text):
-        x1, y1 = float(m.group(1)), float(m.group(2))
-        x2, y2 = float(m.group(3)), float(m.group(4))
-        w = float(m.group(5))
-        layer = m.group(6)
-        nid = int(m.group(7))
-        nname = net_id_to_name.get(nid, "")
-        if nname:
-            net_segs.setdefault(nname, []).append((x1, y1, x2, y2, w, layer))
+    for blk in iter_sexpr_blocks(text, "(segment"):
+        s_m = _START_RE.search(blk)
+        e_m = _END_RE.search(blk)
+        w_m = _WIDTH_RE.search(blk)
+        l_m = _LAYER_RE.search(blk)
+        nname = resolve_net_name(blk, id_to_name)
+        if not (s_m and e_m and w_m and l_m and nname):
+            continue
+        net_segs.setdefault(nname, []).append(
+            (
+                float(s_m.group(1)),
+                float(s_m.group(2)),
+                float(e_m.group(1)),
+                float(e_m.group(2)),
+                float(w_m.group(1)),
+                l_m.group(1),
+            )
+        )
     return net_segs
 
 
@@ -135,6 +150,61 @@ def _estimate_pair_spacing_mm(
     return best
 
 
+# (positive suffix, negative suffix) applied to the trailing token of a net name.
+_DIFF_SUFFIX_PAIRS = (
+    ("HIGH", "LOW"),
+    ("HI", "LO"),
+    ("DP", "DN"),
+    ("D+", "D-"),
+    ("H", "L"),
+    ("P", "N"),
+    ("+", "-"),
+)
+
+
+def _discover_diff_pairs(
+    upper_map: dict[str, str],
+) -> list[tuple[str, str, str, float, float]]:
+    """Pair differential nets by trailing polarity token, independent of bus index.
+
+    Matches `CANH/CANL`, `CAN_H/CAN_L`, `CAN1_H/CAN1_L`, `CAN_2_HI/CAN_2_LO`,
+    `USB_DP/USB_DN` and `*_D+/*_D-`, so an indexed bus is never skipped.
+    """
+    pairs: list[tuple[str, str, str, float, float]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for u_name in sorted(upper_map):
+        base_bus = "USB" if "USB" in u_name else ("CAN" if "CAN" in u_name else None)
+        if base_bus is None:
+            continue
+        for pos, neg in _DIFF_SUFFIX_PAIRS:
+            if not u_name.endswith(pos):
+                continue
+            stem = u_name[: -len(pos)]
+            # Reject accidental matches such as CAN1_SPLIT / CS_CANFD: the polarity
+            # token must terminate the name right after a separator or the bus word.
+            if (
+                stem
+                and stem[-1].isalnum()
+                and pos.isalpha()
+                and len(pos) <= 2
+                and not stem.upper().endswith(("CAN", "USB", "D"))
+            ):
+                continue
+            cand = stem + neg
+            if cand in upper_map and cand != u_name:
+                key = (upper_map[u_name], upper_map[cand])
+                if key not in seen and (upper_map[cand], upper_map[u_name]) not in seen:
+                    seen.add(key)
+                    if base_bus == "USB":
+                        pairs.append(("USB", upper_map[u_name], upper_map[cand], 90.0, 10.0))
+                    else:
+                        pairs.append(("CAN", upper_map[u_name], upper_map[cand], 120.0, 10.0))
+            break
+
+    return pairs
+
+
 def run_em_si_gate(
     pcb_path: str | Path,
     profile: MissionProfile,
@@ -163,25 +233,7 @@ def run_em_si_gate(
     net_names = sorted(net_segs.keys())
     upper_map = {n.upper(): n for n in net_names}
 
-    # Match CANH / CANL
-    for u_name, orig_p in upper_map.items():
-        if "CANH" in u_name or u_name.endswith(("CAN_H", "CAN_P")):
-            cand_n = (
-                u_name.replace("CANH", "CANL")
-                .replace("CAN_H", "CAN_L")
-                .replace("CAN_P", "CAN_N")
-            )
-            if cand_n in upper_map:
-                pair_specs.append(("CAN", orig_p, upper_map[cand_n], 120.0, 10.0))
-
-    # Match USB D+ / D-
-    for u_name, orig_p in upper_map.items():
-        if "USB_DP" in u_name or "USB_D+" in u_name or u_name.endswith("_DP"):
-            cand_n = u_name.replace("USB_DP", "USB_DN").replace("USB_D+", "USB_D-")
-            if cand_n == u_name and u_name.endswith("_DP"):
-                cand_n = u_name[:-3] + "_DN"
-            if cand_n in upper_map and orig_p != upper_map[cand_n]:
-                pair_specs.append(("USB", orig_p, upper_map[cand_n], 90.0, 10.0))
+    pair_specs.extend(_discover_diff_pairs(upper_map))
 
     pairs_checked = 0
     for bus_type, net_p, net_n, target_z, max_skew_mm in pair_specs:

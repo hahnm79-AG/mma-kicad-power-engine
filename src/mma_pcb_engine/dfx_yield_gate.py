@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from mma_pcb_engine.kicad_net_syntax import build_net_id_map, resolve_net_name
 from mma_pcb_engine.profile_loader import MissionProfile
 
 _PKG_ORDER = {"0201": 1, "0402": 2, "0603": 3, "0805": 4, "1206": 5, "1210": 6, "1812": 7, "2220": 8}
@@ -49,7 +50,8 @@ class _FootprintGeom:
     x: float
     y: float
     angle_deg: float
-    smd_pads: tuple[tuple[float, float, float, float, str], ...]  # (abs_x, abs_y, w, h, net)
+    # (abs_x, abs_y, w, h, net, pad_number)
+    smd_pads: tuple[tuple[float, float, float, float, str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,7 @@ class _ViaGeom:
     y: float
     size_mm: float
     drill_mm: float
-    net_id: int
+    net_name: str
 
 
 def _extract_balanced_blocks(text: str, marker: str) -> list[str]:
@@ -112,6 +114,7 @@ def _parse_pcb_geometry(
     min_hole_drill_mm: float,
 ) -> tuple[list[_EdgeSeg], list[_Hole], list[_FootprintGeom], list[_ViaGeom], int, float | None]:
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    _net_id_map = build_net_id_map(text)
     edges: list[_EdgeSeg] = []
     holes: list[_Hole] = []
     footprints: list[_FootprintGeom] = []
@@ -152,7 +155,7 @@ def _parse_pcb_geometry(
         at_m = re.search(r"\(at\s+([-0-9.]+)\s+([-0-9.]+)\)", blk)
         sz_m = re.search(r"\(size\s+([0-9.]+)\)", blk)
         dr_m = re.search(r"\(drill\s+([0-9.]+)\)", blk)
-        net_m = re.search(r"\(net\s+(\d+)\)", blk)
+        via_net = resolve_net_name(blk, _net_id_map) or ""
         if at_m and sz_m and dr_m:
             vias.append(
                 _ViaGeom(
@@ -160,7 +163,7 @@ def _parse_pcb_geometry(
                     y=float(at_m.group(2)),
                     size_mm=float(sz_m.group(1)),
                     drill_mm=float(dr_m.group(1)),
-                    net_id=int(net_m.group(1)) if net_m else 0,
+                    net_name=via_net,
                 )
             )
 
@@ -180,12 +183,13 @@ def _parse_pcb_geometry(
         if "FIDUCIAL" in fp_name.upper() or ref.upper().startswith("FID"):
             fiducial_count += 1
 
-        smd_pads: list[tuple[float, float, float, float, str]] = []
+        smd_pads: list[tuple[float, float, float, float, str, str]] = []
         for pad_blk in _extract_balanced_blocks(blk, "(pad"):
+            pnum_m = re.search(r'\(pad\s+"([^"]*)"', pad_blk)
             pat_m = re.search(r"\(at\s+([-0-9.]+)\s+([-0-9.]+)", pad_blk)
             psz_m = re.search(r"\(size\s+([0-9.]+)\s+([0-9.]+)\)", pad_blk)
             pdr_m = re.search(r"\(drill\s+([0-9.]+)", pad_blk)
-            pnet_m = re.search(r'\(net\s+\d+\s+"([^"]*)"\)', pad_blk)
+            pad_net = resolve_net_name(pad_blk, _net_id_map) or ""
             px = fx + (float(pat_m.group(1)) if pat_m else 0.0)
             py = fy + (float(pat_m.group(2)) if pat_m else 0.0)
             if "np_thru_hole" in pad_blk or "thru_hole" in pad_blk:
@@ -194,7 +198,14 @@ def _parse_pcb_geometry(
                     holes.append(_Hole(x=px, y=py, drill_mm=drill, ref=ref or fp_name))
             elif " smd " in pad_blk and psz_m:
                 smd_pads.append(
-                    (px, py, float(psz_m.group(1)), float(psz_m.group(2)), pnet_m.group(1) if pnet_m else "")
+                    (
+                        px,
+                        py,
+                        float(psz_m.group(1)),
+                        float(psz_m.group(2)),
+                        pad_net,
+                        pnum_m.group(1) if pnum_m else "",
+                    )
                 )
 
         footprints.append(
@@ -212,13 +223,65 @@ def _parse_pcb_geometry(
     return edges, holes, footprints, vias, fiducial_count, solder_mask_min_mm
 
 
+_THERMAL_PAD_NAMES = {"EP", "TH", "THERMAL", "PAD", "EPAD", "TAB", "DAP"}
+_THERMAL_MIN_AREA_MM2 = 4.0
+_THERMAL_MIN_SIDE_MM = 1.8
+
+
+def _thermal_pad_indices(fp: _FootprintGeom) -> set[int]:
+    """Indices of SMD pads that qualify as a central exposed thermal pad (IPC-7093).
+
+    A pad qualifies only if it is clearly the heat-sinking pad of a power package:
+    either explicitly named (EP / THERMAL / TAB / DAP, or a number above the signal
+    pin count), or it is the single largest pad, is big in both axes, and sits near
+    the footprint origin while the part has other, much smaller pads.
+    """
+    pads = fp.smd_pads
+    if not pads:
+        return set()
+
+    exempt: set[int] = set()
+    areas = [pw * ph for _x, _y, pw, ph, _n, _num in pads]
+    max_area = max(areas)
+
+    for idx, (_px, _py, pw, ph, _net, num) in enumerate(pads):
+        if num.strip().upper() in _THERMAL_PAD_NAMES:
+            exempt.add(idx)
+
+    if exempt:
+        return exempt
+
+    if len(pads) < 3:
+        return exempt
+
+    # Largest pad, provided it genuinely dominates the signal pads of the package.
+    signal_areas = sorted(areas)[:-1]
+    median_signal = signal_areas[len(signal_areas) // 2] if signal_areas else 0.0
+    best = areas.index(max_area)
+    px, py, pw, ph, _net, _num = pads[best]
+    centred = abs(px - fp.x) <= max(pw, 1.5) and abs(py - fp.y) <= max(ph, 1.5)
+    if (
+        max_area >= _THERMAL_MIN_AREA_MM2
+        and min(pw, ph) >= _THERMAL_MIN_SIDE_MM
+        and median_signal > 0.0
+        and max_area >= 4.0 * median_signal
+        and centred
+    ):
+        exempt.add(best)
+    return exempt
+
+
 def run_dfx_yield_gate(
     pcb_path: Path,
     profile: MissionProfile,
     *,
     stage: str = "evt",
+    coverage: dict | None = None,
 ) -> list[DfxFinding]:
-    """Run Domain 16 Apple/Tier-1 DfX checks on a .kicad_pcb (strictly read-only)."""
+    """Run Domain 16 Apple/Tier-1 DfX checks on a .kicad_pcb (strictly read-only).
+
+    ``coverage`` is filled in place with the real number of geometry items inspected.
+    """
     policy = profile.policy_for_stage(stage)
     dfx = profile.dfx_tier1
     blocking = policy.dfx_block
@@ -300,12 +363,16 @@ def run_dfx_yield_gate(
                     )
                 )
 
-    # 2. Via-in-Pad (VIPPO) check
+    # 2. Via-in-Pad (VIPPO) check — IPC-4761 Type VII.
+    # Only deliberate thermal vias in a central exposed thermal pad (QFN/DPAK/regulator
+    # EP) are exempt. Every via landing on a signal or passive SMD pad stays blocking
+    # while `vippo_ipc4761_type_vii` is false, because those cannot be reliably filled
+    # and capped on a standard, low-cost 4-layer process.
     if not allow_vippo:
         for fp in footprints:
-            for px, py, pw, ph, _net in fp.smd_pads:
-                # Skip large central thermal pads (>= 3.5 x 3.5 mm)
-                if pw >= 3.5 and ph >= 3.5:
+            exempt = _thermal_pad_indices(fp)
+            for idx, (px, py, pw, ph, _net, _num) in enumerate(fp.smd_pads):
+                if idx in exempt:
                     continue
                 for v in vias:
                     if abs(v.x - px) <= (pw / 2.0) and abs(v.y - py) <= (ph / 2.0):
@@ -315,8 +382,8 @@ def run_dfx_yield_gate(
                                 gate="G5_DFX_YIELD_MECHANICAL",
                                 code="DFX_VIPPO_FORBIDDEN",
                                 message=(
-                                    f"Via at ({v.x:.2f}, {v.y:.2f}) falls inside SMD pad of {fp.ref} "
-                                    f"without VIPPO enabled in profile."
+                                    f"Via at ({v.x:.2f}, {v.y:.2f}) falls inside signal/passive SMD "
+                                    f"pad '{_num or idx + 1}' of {fp.ref} without VIPPO enabled in profile."
                                 ),
                                 standard="D16 / IPC-4761 Type VII VIPPO",
                                 blocking=blocking,
@@ -373,6 +440,24 @@ def run_dfx_yield_gate(
                 blocking=False,
                 location="board_global",
             )
+        )
+
+    if coverage is not None:
+        smd_pads = sum(len(f.smd_pads) for f in footprints)
+        coverage.update(
+            {
+                "items_checked": len(footprints) + len(vias) + len(holes) + len(edges),
+                "coverage_details": {
+                    "footprints_checked": len(footprints),
+                    "pads_checked": smd_pads,
+                    "vias_checked": len(vias),
+                    "mounting_holes_checked": len(holes),
+                    "edge_segments_checked": len(edges),
+                    "fiducials_found": fiducial_count,
+                    "solder_mask_min_mm": sm_min_mm,
+                    "vippo_allowed": allow_vippo,
+                },
+            }
         )
 
     return findings

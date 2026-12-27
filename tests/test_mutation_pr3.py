@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import ClassVar
+
+import pytest
 
 from mma_pcb_engine.em_si_gate import run_em_si_gate
 from mma_pcb_engine.exit_codes import ExitCode
@@ -135,3 +138,122 @@ def test_mutant_hw_contract_hash_tamper(tmp_path: Path) -> None:
     assert "MMA_VERIFY_HW_CONTRACT_HASH" in h_a.read_text(encoding="utf-8")
     assert Path(res_a.sha256_path).exists()
     assert json.loads(c_a.read_text(encoding="utf-8"))["contract_sha256"] == res_a.contract_sha256
+
+
+# ---------------------------------------------------------------------------
+# Anti-Silent-Zero coverage tests (engine v1.0.0 hardening)
+# ---------------------------------------------------------------------------
+
+_KICAD10_BOARD = """(kicad_pcb
+\t(version 20260206)
+\t(generator "pcbnew")
+\t(generator_version "10.0")
+\t(net "")
+\t(net "GND")
+\t(net "SOL_OUT0")
+\t(footprint "Resistor_SMD:R_0805_2012Metric"
+\t\t(at 20 20)
+\t\t(property "Reference" "R1")
+\t\t(property "Value" "120R")
+\t\t(pad "1" smd roundrect
+\t\t\t(at -1 0)
+\t\t\t(size 1.0 1.4)
+\t\t\t(layers "F.Cu" "F.Paste" "F.Mask")
+\t\t\t(net "SOL_OUT0")
+\t\t)
+\t\t(pad "2" smd roundrect
+\t\t\t(at 1 0)
+\t\t\t(size 1.0 1.4)
+\t\t\t(layers "F.Cu" "F.Paste" "F.Mask")
+\t\t\t(net "GND")
+\t\t)
+\t)
+\t(segment
+\t\t(start 10 10)
+\t\t(end 30 10)
+\t\t(width 0.6)
+\t\t(layer "F.Cu")
+\t\t(net "SOL_OUT0")
+\t)
+\t(segment
+\t\t(start 10 12)
+\t\t(end 30 12)
+\t\t(width 0.6)
+\t\t(layer "F.Cu")
+\t\t(net "GND")
+\t)
+)
+"""
+
+
+def test_kicad10_named_nets_produce_real_coverage(tmp_path: Path) -> None:
+    """(a) A KiCad 10 SKiDL board MUST yield items_checked > 0, never a silent zero.
+
+    KiCad 10 dropped the numeric net ordinal: `(net "GND")` replaced `(net 12 "GND")`.
+    Parsers keyed on the old syntax read zero segments and zero pads, then reported
+    `0 violations` as if the board were clean.
+    """
+    from mma_pcb_engine.ipc2152 import extract_pcb_net_min_widths_mm
+    from mma_pcb_engine.netlist_linter import parse_kicad_pcb_to_netlist
+
+    pcb = tmp_path / "k10.kicad_pcb"
+    pcb.write_text(_KICAD10_BOARD, encoding="utf-8")
+
+    widths = extract_pcb_net_min_widths_mm(pcb)
+    assert widths, "KiCad 10 segments must be parsed, not silently skipped"
+    assert "SOL_OUT0" in widths
+    assert widths["SOL_OUT0"][0] == pytest.approx(0.6)
+
+    model = parse_kicad_pcb_to_netlist(pcb)
+    assert model.components, "footprints must parse"
+    assert model.nets, "KiCad 10 pad nets must parse, not silently resolve to zero nets"
+    assert {p.ref for p in model.nets["SOL_OUT0"]} == {"R1"}
+
+
+def test_blind_spot_is_reported_when_a_mandatory_gate_inspects_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(b) A mandatory gate that inspects 0 items MUST raise AUDIT_BLIND_SPOT (P0).
+
+    A gate returning no findings because its parser found nothing is a coverage
+    failure, and must never be presented to the user as a clean pass.
+    """
+    from mma_pcb_engine import auditor as auditor_mod
+
+    pcb = tmp_path / "k10.kicad_pcb"
+    pcb.write_text(_KICAD10_BOARD, encoding="utf-8")
+
+    # Force Gate G4 to inspect nothing, exactly as a broken parser would.
+    monkeypatch.setattr(
+        auditor_mod,
+        "lint_netlist",
+        lambda *a, **k: [],
+    )
+    monkeypatch.setattr(
+        auditor_mod,
+        "parse_kicad_pcb_to_netlist",
+        lambda *a, **k: _EmptyNetlist(),
+    )
+
+    result = auditor_mod.run_board_audit(
+        tmp_path,
+        profile_name="agro_automotive_class3",
+        stage="dvt",
+        out_dir=tmp_path / "out",
+        current_map={"SOL_OUT0": 10.0},
+    )
+
+    blind = [f for f in result.findings if f.code == "AUDIT_BLIND_SPOT"]
+    assert blind, "a mandatory gate with items_checked == 0 must be flagged"
+    assert all(f.severity == "P0" and f.blocking for f in blind)
+    assert any(f.gate == "G4_NETLIST_LINTER" for f in blind)
+    assert result.verdict == "NO-GO"
+    assert result.gate_coverage["G3_PHYSICS_IPC2152"]["items_checked"] > 0
+
+
+class _EmptyNetlist:
+    """Stand-in for a netlist parser that silently returns nothing."""
+
+    components: ClassVar[dict] = {}
+    nets: ClassVar[dict] = {}

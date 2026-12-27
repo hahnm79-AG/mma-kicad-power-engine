@@ -7,6 +7,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from mma_pcb_engine.kicad_net_syntax import (
+    build_net_id_map,
+    iter_sexpr_blocks,
+    resolve_net_name,
+)
+
 MIL_PER_MM = 39.37007874015748
 COPPER_THICKNESS_MIL_PER_OZ = 1.378
 K_EXTERNAL = 0.048
@@ -29,6 +35,7 @@ class TraceCheckResult:
     estimated_temp_rise_c: float
     max_temp_rise_c: float
     passed: bool
+    plane_fed: bool = False
 
 
 def min_trace_width_mm(
@@ -75,65 +82,57 @@ def is_internal_layer(layer_name: str) -> bool:
     return upper not in ("F.CU", "B.CU")
 
 
-_NET_DEF_RE = re.compile(r'\(net\s+(\d+)\s+"([^"]*)"\)')
 _WIDTH_RE = re.compile(r"\(width\s+([0-9.]+)\)")
 _LAYER_RE = re.compile(r'\(layer\s+"?([^"\s)]+)"?\)')
-_NET_ID_RE = re.compile(r"\(net\s+(\d+)\)")
 
 
 def _iter_segment_blocks(text: str) -> list[str]:
     """Extract balanced `(segment ...)` S-expression blocks from KiCad PCB text."""
-    blocks: list[str] = []
-    marker = "(segment"
-    pos = 0
-    n = len(text)
-    while True:
-        start = text.find(marker, pos)
-        if start == -1:
-            break
-        depth = 0
-        idx = start
-        while idx < n:
-            ch = text[idx]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    blocks.append(text[start : idx + 1])
-                    pos = idx + 1
-                    break
-            idx += 1
-        else:
-            break
-    return blocks
+    return iter_sexpr_blocks(text, "(segment")
 
 
 def extract_pcb_net_min_widths_mm(pcb_path: Path) -> dict[str, tuple[float, str]]:
-    """Read-only extraction of minimum routed segment width (mm) and layer per net name."""
+    """Read-only extraction of minimum routed segment width (mm) and layer per net name.
+
+    Accepts both legacy `(net 12)` and KiCad 10 `(net "NAME")` segment syntax.
+    """
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
-    id_to_name: dict[int, str] = {}
-    for match in _NET_DEF_RE.finditer(text):
-        id_to_name[int(match.group(1))] = match.group(2)
+    id_to_name = build_net_id_map(text)
 
     min_widths: dict[str, tuple[float, str]] = {}
     for body in _iter_segment_blocks(text):
         w_m = _WIDTH_RE.search(body)
         l_m = _LAYER_RE.search(body)
-        n_m = _NET_ID_RE.search(body)
-        if not (w_m and l_m and n_m):
+        net_name = resolve_net_name(body, id_to_name)
+        if not (w_m and l_m and net_name):
             continue
         width_mm = float(w_m.group(1))
         layer = l_m.group(1)
-        net_id = int(n_m.group(1))
-        net_name = id_to_name.get(net_id, f"NET_{net_id}")
-        if not net_name:
-            continue
         prev = min_widths.get(net_name)
         if prev is None or width_mm < prev[0]:
             min_widths[net_name] = (width_mm, layer)
 
     return min_widths
+
+
+def extract_plane_fed_nets(pcb_path: Path) -> set[str]:
+    """Net names carrying a filled copper zone (plane/pour) on any layer.
+
+    A plane-fed net spreads its current across the pour, so the narrowest routed
+    stub is a branch tap, not the ampacity bottleneck. Judging such a net by that
+    stub manufactures a false over-temperature finding, so it is reported under a
+    distinct, non-blocking code for manual neck review instead.
+    """
+    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    id_to_name = build_net_id_map(text)
+    planes: set[str] = set()
+    for blk in iter_sexpr_blocks(text, "(zone"):
+        if "(keepout" in blk:
+            continue
+        name = resolve_net_name(blk, id_to_name)
+        if name:
+            planes.add(name)
+    return planes
 
 
 def audit_ipc2152_pcb(
@@ -145,6 +144,7 @@ def audit_ipc2152_pcb(
 ) -> list[TraceCheckResult]:
     """Audit routed trace widths in a .kicad_pcb against declared net currents (IPC-2152)."""
     net_widths = extract_pcb_net_min_widths_mm(pcb_path)
+    plane_nets_upper = {n.upper() for n in extract_plane_fed_nets(pcb_path)}
     net_widths_upper = {k.upper(): (k, v[0], v[1]) for k, v in net_widths.items()}
 
     results: list[TraceCheckResult] = []
@@ -168,6 +168,7 @@ def audit_ipc2152_pcb(
             copper_oz=default_copper_oz,
             is_internal=internal,
         )
+        plane_fed = actual_name.upper() in plane_nets_upper
         passed = width_mm + 1e-6 >= req_width and est_dt <= max_temp_rise_c + 1e-6
         results.append(
             TraceCheckResult(
@@ -181,6 +182,7 @@ def audit_ipc2152_pcb(
                 estimated_temp_rise_c=round(est_dt, 2),
                 max_temp_rise_c=float(max_temp_rise_c),
                 passed=passed,
+                plane_fed=plane_fed,
             )
         )
     return results

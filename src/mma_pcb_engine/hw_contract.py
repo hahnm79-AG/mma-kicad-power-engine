@@ -13,7 +13,7 @@ from mma_pcb_engine.lvs_checker import parse_kicad_netlist
 _PROP_REF_RE = re.compile(r'\(property\s+"Reference"\s+"([^"]+)"')
 _PROP_VAL_RE = re.compile(r'\(property\s+"Value"\s+"([^"]+)"')
 _LABEL_RE = re.compile(r'\((?:global_label|hierarchical_label|label)\s+"([^"]+)"')
-_PCB_NET_RE = re.compile(r'\(net\s+\d+\s+"([^"]+)"\)')
+_PCB_NET_RE = re.compile(r'\(net\s+(?:\d+\s+)?"([^"]+)"\s*\)')
 _REV_RE = re.compile(r'\(rev\s+"([^"]+)"\)')
 
 _MCU_KEYWORDS = ("ESP32", "STM32", "RP2040", "MCU", "ATMEGA", "PIC", "NRF", "CAN")

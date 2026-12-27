@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from mma_pcb_engine.kicad_net_syntax import build_net_id_map, resolve_net_name
 from mma_pcb_engine.profile_loader import MissionProfile
 
 
@@ -31,14 +32,14 @@ class _Seg:
     y2: float
     width: float
     layer: str
-    net_id: int
+    net_name: str
 
 
 @dataclass(frozen=True)
 class _Via:
     x: float
     y: float
-    net_id: int
+    net_name: str
 
 
 @dataclass(frozen=True)
@@ -131,8 +132,12 @@ def run_emc_esd_gate(
     profile: MissionProfile,
     *,
     stage: str = "evt",
+    coverage: dict | None = None,
 ) -> list[EmcFinding]:
-    """Run Domains 4 & 17 EMC/ESD/Via-Stitching/Isolation Moat checks (read-only)."""
+    """Run Domains 4 & 17 EMC/ESD/Via-Stitching/Isolation Moat checks (read-only).
+
+    ``coverage`` is filled in place with the real number of items inspected.
+    """
     policy = profile.policy_for_stage(stage)
     dfx = profile.dfx_tier1
     blocking = policy.emc_esd_block
@@ -146,9 +151,7 @@ def run_emc_esd_gate(
     )
 
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
-    id_to_net: dict[int, str] = {}
-    for m in re.finditer(r'\(net\s+(\d+)\s+"([^"]*)"\)', text):
-        id_to_net[int(m.group(1))] = m.group(2)
+    id_to_net = build_net_id_map(text)
 
     segments: list[_Seg] = []
     for blk in _extract_balanced(text, "(segment"):
@@ -156,8 +159,8 @@ def run_emc_esd_gate(
         e_m = re.search(r"\(end\s+([-0-9.]+)\s+([-0-9.]+)\)", blk)
         w_m = re.search(r"\(width\s+([0-9.]+)\)", blk)
         l_m = re.search(r'\(layer\s+"?([^"\s)]+)"?\)', blk)
-        n_m = re.search(r"\(net\s+(\d+)\)", blk)
-        if s_m and e_m and w_m and l_m and n_m:
+        n_name = resolve_net_name(blk, id_to_net)
+        if s_m and e_m and w_m and l_m and n_name:
             segments.append(
                 _Seg(
                     float(s_m.group(1)),
@@ -166,16 +169,16 @@ def run_emc_esd_gate(
                     float(e_m.group(2)),
                     float(w_m.group(1)),
                     l_m.group(1),
-                    int(n_m.group(1)),
+                    n_name,
                 )
             )
 
     vias: list[_Via] = []
     for blk in _extract_balanced(text, "(via"):
         at_m = re.search(r"\(at\s+([-0-9.]+)\s+([-0-9.]+)\)", blk)
-        n_m = re.search(r"\(net\s+(\d+)\)", blk)
-        if at_m and n_m:
-            vias.append(_Via(float(at_m.group(1)), float(at_m.group(2)), int(n_m.group(1))))
+        n_name = resolve_net_name(blk, id_to_net)
+        if at_m and n_name:
+            vias.append(_Via(float(at_m.group(1)), float(at_m.group(2)), n_name))
 
     pads: list[_PadPos] = []
     for blk in _extract_balanced(text, "(footprint"):
@@ -189,11 +192,11 @@ def run_emc_esd_gate(
         val = val_m.group(1) if val_m else ""
         for pblk in _extract_balanced(blk, "(pad"):
             pat_m = re.search(r"\(at\s+([-0-9.]+)\s+([-0-9.]+)", pblk)
-            pnet_m = re.search(r'\(net\s+\d+\s+"([^"]+)"\)', pblk)
-            if pnet_m:
+            pnet_name = resolve_net_name(pblk, id_to_net)
+            if pnet_name:
                 px = fx + (float(pat_m.group(1)) if pat_m else 0.0)
                 py = fy + (float(pat_m.group(2)) if pat_m else 0.0)
-                pads.append(_PadPos(ref=ref, value=val, x=px, y=py, net_name=pnet_m.group(1)))
+                pads.append(_PadPos(ref=ref, value=val, x=px, y=py, net_name=pnet_name))
 
     # Extract keepout / isolation moat polygons
     keepout_polys: list[list[tuple[float, float]]] = []
@@ -249,9 +252,9 @@ def run_emc_esd_gate(
             )
 
     # 2. Return Via Stitching for critical/high-speed nets
-    gnd_vias = [v for v in vias if "GND" in id_to_net.get(v.net_id, "").upper()]
+    gnd_vias = [v for v in vias if "GND" in v.net_name.upper()]
     for v in vias:
-        net_name = id_to_net.get(v.net_id, "")
+        net_name = v.net_name
         if not net_name.upper().startswith(crit_prefixes):
             continue
         has_stitch = any(math.hypot(v.x - gv.x, v.y - gv.y) <= stitch_max_mm for gv in gnd_vias)
@@ -274,7 +277,7 @@ def run_emc_esd_gate(
 
     # 3. Isolation moat / keepout crossing
     for seg in segments:
-        net_name = id_to_net.get(seg.net_id, f"NET_{seg.net_id}")
+        net_name = seg.net_name
         for poly in keepout_polys:
             if _seg_crosses_poly(seg, poly):
                 findings.append(
@@ -292,5 +295,20 @@ def run_emc_esd_gate(
                     )
                 )
                 break
+
+    if coverage is not None:
+        coverage.update(
+            {
+                "items_checked": len(segments) + len(vias) + len(pads),
+                "coverage_details": {
+                    "segments_checked": len(segments),
+                    "vias_checked": len(vias),
+                    "pads_checked": len(pads),
+                    "nets_with_pads": len(pads_by_net),
+                    "keepout_moats_found": len(keepout_polys),
+                    "critical_net_prefixes": list(crit_prefixes),
+                },
+            }
+        )
 
     return findings

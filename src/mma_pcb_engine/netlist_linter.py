@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from mma_pcb_engine.kicad_net_syntax import build_net_id_map, resolve_net_name
 from mma_pcb_engine.profile_loader import MissionProfile
 
 _MCU_TOKENS = ("ESP32", "STM32", "RP2040", "ATMEGA", "NRF52", "PIC", "MCU")
@@ -70,6 +71,11 @@ def _infer_net_voltage_v(net_name: str) -> float | None:
     return None
 
 
+def infer_net_voltage_v(net_name: str) -> float | None:
+    """Public alias: best-effort nominal rail voltage inferred from a net name."""
+    return _infer_net_voltage_v(net_name)
+
+
 def _is_mcu(comp: ComponentNode) -> bool:
     val_u = comp.value.upper()
     return comp.ref.upper().startswith("U") and any(t in val_u for t in _MCU_TOKENS)
@@ -124,6 +130,7 @@ def _extract_balanced_blocks(text: str, marker: str) -> list[str]:
 def parse_kicad_pcb_to_netlist(pcb_path: Path) -> NetlistModel:
     """Best-effort read-only netlist extraction from `.kicad_pcb` footprints & pads."""
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    _net_id_map = build_net_id_map(text)
     components: dict[str, ComponentNode] = {}
     nets: dict[str, list[NetPin]] = {}
 
@@ -162,9 +169,9 @@ def parse_kicad_pcb_to_netlist(pcb_path: Path) -> NetlistModel:
 
         for pad_blk in _extract_balanced_blocks(block, "(pad"):
             pnum_m = re.search(r'\(pad\s+"([^"]*)"', pad_blk)
-            pnet_m = re.search(r'\(net\s+\d+\s+"([^"]+)"\)', pad_blk)
-            if pnum_m and pnet_m:
-                nets.setdefault(pnet_m.group(1), []).append(
+            pnet_name = resolve_net_name(pad_blk, _net_id_map)
+            if pnum_m and pnet_name:
+                nets.setdefault(pnet_name, []).append(
                     NetPin(ref=ref, pin=pnum_m.group(1))
                 )
 

@@ -83,6 +83,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON file with operating voltages, Tj dissipations, and ADC dividers.",
     )
+    p_audit.add_argument(
+        "--reference-bom",
+        type=Path,
+        action="append",
+        default=None,
+        help=(
+            "Master/purchasing BOM CSV carrying component voltage ratings "
+            "(e.g. '100nF/16V'). Repeatable. Lets Gate G7 resolve ratings when the "
+            "board BOM only carries capacitance."
+        ),
+    )
 
     p_render = sub.add_parser("render", help="Export .STEP + 3 high-res 1920x1080 PNG renders.")
     p_render.add_argument("pcb", type=Path, help="Path to .kicad_pcb file.")
@@ -262,6 +273,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 current_map_path=args.current_map,
                 op_spec_path=args.op_spec,
+                reference_bom_paths=args.reference_bom,
             )
         except ProfileValidationError as exc:
             print(f"[FAIL] {exc}")

@@ -3,7 +3,10 @@
 Capabilities:
 1. Protect internal copper planes (In1.Cu, In2.Cu) by converting `(type signal)`
    to `(type power)` so FreeRouting does not slice power/GND planes.
-2. Preserve native NetClass clearances (`Power_HV`, `Power_LV`) when excluding
+2. Forbid via-in-pad on SMD pads (`(control (via_at_smd off))`) so the router
+   produces dog-bone fanout instead of vias the fab cannot fill and cap without
+   an IPC-4761 Type VII (VIPPO) process.
+3. Preserve native NetClass clearances (`Power_HV`, `Power_LV`) when excluding
    plane-connected pins from ratsnest by creating 1-pin stubs (`__pstub_N`)
    inside the corresponding `(class ...)` blocks.
 """
@@ -23,6 +26,7 @@ class DsnPatchReport:
     planes_protected: tuple[str, ...]
     stubs_created: int
     classes_updated: tuple[str, ...]
+    via_at_smd: str | None = None
 
 
 def protect_internal_planes(
@@ -42,6 +46,39 @@ def protect_internal_planes(
             protected.append(layer)
             updated = new_text
     return updated, protected
+
+
+def set_via_at_smd(dsn_text: str, allowed: bool = False) -> tuple[str, bool]:
+    """Force `(control (via_at_smd on|off))` inside the DSN `(structure ...)` scope.
+
+    FreeRouting defaults to placing a via directly inside an SMD pad when it needs a
+    layer change there. On a standard 4-layer process those vias wick solder away
+    from the joint and cannot be filled and capped, so every one of them is a
+    manufacturing defect unless the fab runs IPC-4761 Type VII. Turning this off
+    makes the router escape the pad first and drop the via on open copper.
+
+    Returns ``(patched_text, applied)``.
+    """
+    value = "on" if allowed else "off"
+    existing = re.search(r"\(via_at_smd\s+(on|off)\s*\)", dsn_text, re.IGNORECASE)
+    if existing:
+        return (
+            dsn_text[: existing.start()] + f"(via_at_smd {value})" + dsn_text[existing.end() :],
+            True,
+        )
+
+    control = re.search(r"\(control\b", dsn_text, re.IGNORECASE)
+    if control:
+        insert_at = control.end()
+        return dsn_text[:insert_at] + f"\n      (via_at_smd {value})" + dsn_text[insert_at:], True
+
+    structure = re.search(r"\(structure\b", dsn_text, re.IGNORECASE)
+    if structure:
+        insert_at = structure.end()
+        block = f"\n    (control\n      (via_at_smd {value})\n    )"
+        return dsn_text[:insert_at] + block + dsn_text[insert_at:], True
+
+    return dsn_text, False
 
 
 def inject_netclass_pin_stubs(
@@ -105,6 +142,7 @@ def patch_dsn_file(
     plane_layers: Sequence[str] = ("In1.Cu", "In2.Cu"),
     excluded_pins_by_class: Mapping[str, Iterable[str]] | None = None,
     output_path: str | Path | None = None,
+    via_at_smd_allowed: bool = False,
 ) -> DsnPatchReport:
     """Read, patch, and write a Specctra .dsn file in UTF-8 without BOM."""
     src = Path(dsn_path)
@@ -112,6 +150,7 @@ def patch_dsn_file(
     text = src.read_text(encoding="utf-8")
 
     text, protected = protect_internal_planes(text, plane_layers=plane_layers)
+    text, via_applied = set_via_at_smd(text, allowed=via_at_smd_allowed)
     stubs_created = 0
     classes_updated: list[str] = []
     if excluded_pins_by_class:
@@ -124,4 +163,5 @@ def patch_dsn_file(
         planes_protected=tuple(protected),
         stubs_created=stubs_created,
         classes_updated=tuple(classes_updated),
+        via_at_smd=("on" if via_at_smd_allowed else "off") if via_applied else None,
     )
