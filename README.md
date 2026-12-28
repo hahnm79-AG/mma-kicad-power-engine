@@ -69,7 +69,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
 # 2. Instalar direto do GitHub (ou modo editável local: pip install -e ".[dev]")
-pip install git+https://github.com/MMA-Maquinas-Agricolas/mma-kicad-power-engine.git
+pip install git+https://github.com/hahnm79-AG/mma-kicad-power-engine.git
 
 # 3. Diagnosticar ambiente, perfis YAML e binários externos
 python -m mma_pcb_engine doctor
