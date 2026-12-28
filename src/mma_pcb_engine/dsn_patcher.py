@@ -31,6 +31,7 @@ class DsnPatchReport:
     classes_updated: tuple[str, ...]
     via_at_smd: str | None = None
     smd_via_keepouts: int = 0
+    padstacks_attach_off: int = 0
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,38 @@ def plan_smd_dogbone_fanout(
     return fanouts
 
 
+def inject_padstack_attach_off(dsn_text: str) -> tuple[str, int]:
+    """Force `(attach off)` inside via padstack definitions in Specctra DSN.
+
+    FreeRouting 2.6.0 (Issues #1031/#1042/#1281) can ignore `(via_at_smd off)`
+    when thermal vias exist on the board unless signal via padstacks explicitly
+    declare `(attach off)`.
+    """
+    count = 0
+
+    def _patch_padstack(m: re.Match[str]) -> str:
+        nonlocal count
+        blk = m.group(0)
+        # Only patch via padstacks (not SMD/THT component padstacks)
+        if not re.search(r'\(padstack\s+"?Via', blk, re.IGNORECASE):
+            return blk
+        if re.search(r"\(attach\s+off\)", blk, re.IGNORECASE):
+            return blk
+        if re.search(r"\(attach\s+on\)", blk, re.IGNORECASE):
+            count += 1
+            return re.sub(r"\(attach\s+on\)", "(attach off)", blk, flags=re.IGNORECASE)
+        count += 1
+        return blk[:-1] + " (attach off))"
+
+    patched = re.sub(
+        r'\(padstack\s+"?Via[^)]*(?:\([^)]*\)[^)]*)*\)',
+        _patch_padstack,
+        dsn_text,
+        flags=re.IGNORECASE,
+    )
+    return patched, count
+
+
 def patch_dsn_file(
     dsn_path: str | Path,
     plane_layers: Sequence[str] = ("In1.Cu", "In2.Cu"),
@@ -325,6 +358,9 @@ def patch_dsn_file(
     text, protected = protect_internal_planes(text, plane_layers=plane_layers)
     text, via_applied = set_via_at_smd(text, allowed=via_at_smd_allowed)
     keepouts_added = 0
+    attach_off_count = 0
+    if not via_at_smd_allowed:
+        text, attach_off_count = inject_padstack_attach_off(text)
     if pcb_path is not None and not via_at_smd_allowed:
         text, keepouts_added = inject_smd_via_keepouts(
             text,
@@ -345,4 +381,5 @@ def patch_dsn_file(
         classes_updated=tuple(classes_updated),
         via_at_smd=("on" if via_at_smd_allowed else "off") if via_applied else None,
         smd_via_keepouts=keepouts_added,
+        padstacks_attach_off=attach_off_count,
     )

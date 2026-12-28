@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "description": "Qualified MLCC DC-Bias hyperbolic charge parameters Q(x) (Murata/Samsung/TDK X7R)",
+  "parts": {
+    "CL21B104KBCNNNC": {
+      "value": "100nF/50V",
+      "dielectric": "X7R",
+      "package": "0805",
+      "v_rated_v": 50.0,
+      "c0_uf": 0.1,
+      "c_sat_uf": 0.045,
+      "v_th_v": 22.0,
+      "v_tra_v": 16.0
+    },
+    "CL21B105KBFNNNE": {
+      "value": "1uF/50V",
+      "dielectric": "X7R",
+      "package": "0805",
+      "v_rated_v": 50.0,
+      "c0_uf": 1.0,
+      "c_sat_uf": 0.35,
+      "v_th_v": 18.0,
+      "v_tra_v": 14.0
+    },
+    "CL31B475KBHNNNE": {
+      "value": "4.7uF/50V",
+      "dielectric": "X7R",
+      "package": "1206",
+      "v_rated_v": 50.0,
+      "c0_uf": 4.7,
+      "c_sat_uf": 1.8,
+      "v_th_v": 20.0,
+      "v_tra_v": 15.0
+    },
+    "CL31B106KBHNNNE": {
+      "value": "10uF/50V",
+      "dielectric": "X7R",
+      "package": "1206",
+      "v_rated_v": 50.0,
+      "c0_uf": 10.0,
+      "c_sat_uf": 3.8,
+      "v_th_v": 18.0,
+      "v_tra_v": 14.0
+    },
+    "FS32X106K101EGG": {
+      "value": "10uF/100V",
+      "dielectric": "X7R",
+      "package": "1210",
+      "v_rated_v": 100.0,
+      "c0_uf": 10.0,
+      "c_sat_uf": 5.0,
+      "v_th_v": 42.0,
+      "v_tra_v": 28.0
+    }
+  }
+}

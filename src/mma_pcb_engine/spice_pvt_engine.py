@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +12,56 @@ from pathlib import Path
 from typing import Any
 
 from mma_pcb_engine.profile_loader import MissionProfile
+
+_SPICE_FAILURE_PATTERNS: tuple[str, ...] = (
+    "timestep too small",
+    "singular matrix",
+    "simulation aborted",
+    "convergence failed",
+    "no convergence",
+    "nan",
+    "fatal error",
+)
+
+
+def check_spice_log_convergence(log_text: str) -> tuple[bool, str | None]:
+    """Fail-closed SPICE log inspector (catches ngspice exit-0 silent failures)."""
+    lowered = log_text.lower()
+    for pat in _SPICE_FAILURE_PATTERNS:
+        if pat in lowered:
+            return False, pat
+    return True, None
+
+
+def mlcc_effective_capacitance_uf(
+    v_dc_v: float,
+    *,
+    c0_uf: float,
+    c_sat_uf: float,
+    v_th_v: float,
+    v_tra_v: float,
+    temp_derating_factor: float = 0.85,
+) -> float:
+    """Compute effective MLCC capacitance via Analog Devices hyperbolic Q(x) model.
+
+    C_eff(V) = dQ/dV = (C0 + Csat)/2 - ((C0 - Csat)/2) * tanh(2 * (|V| - Vth) / Vtra)
+    multiplied by conservative X7R temperature derating (-15% at Tmax).
+    """
+    v_abs = abs(v_dc_v)
+    v_tra_safe = max(v_tra_v, 0.5)
+    c_bias = ((c0_uf + c_sat_uf) / 2.0) - ((c0_uf - c_sat_uf) / 2.0) * math.tanh(
+        2.0 * (v_abs - v_th_v) / v_tra_safe
+    )
+    return max(c_sat_uf * 0.5, c_bias) * temp_derating_factor
+
+
+def load_mlcc_dcbias_catalog() -> dict[str, dict[str, Any]]:
+    """Load the internal qualified MLCC DC-Bias catalog."""
+    cat_path = Path(__file__).parent / "profiles" / "mlcc_dcbias_catalog.json"
+    if not cat_path.is_file():
+        return {}
+    data = json.loads(cat_path.read_text(encoding="utf-8"))
+    return dict(data.get("parts", {}))
 
 
 @dataclass(frozen=True)
@@ -87,6 +139,9 @@ def _run_ngspice_divider_corner(
             timeout=15.0,
         )
         if proc.returncode != 0:
+            return None
+        converged, _err = check_spice_log_convergence(proc.stdout + "\n" + proc.stderr)
+        if not converged:
             return None
         for line in proc.stdout.splitlines():
             if "v(out)" in line.lower() and "=" in line:
