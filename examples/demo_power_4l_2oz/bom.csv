@@ -1,0 +1,9 @@
+Reference,Value,Footprint,MPN,Voltage_Rating_V,Dielectric
+J1,Terminal_24V_2Pin,Demo:Terminal_24V_2Pin,1715721,300,
+D1,SMBJ28A,Demo:TVS_SMB,SMBJ28A-E3/52,28,
+C1,100nF/100V X7R,Capacitor_SMD:C_1206_3216Metric,C1206C104K1RACAUTO,100,X7R
+K1,Relay_30A_24V,Demo:Relay_30A,V23134-A0053-C643,24,
+J2,Load_Out_Terminal,Demo:Load_Out_Terminal,1715718,300,
+U1,MCU_Power_Ctrl,Demo:MCU_Generic,STM32G431CBU6,3.3,
+R1,120R,Resistor_SMD:R_1206_3216Metric,CRCW1206120RFKEA,200,
+J3,CAN_Connector,Demo:CAN_Connector,1757242,250,

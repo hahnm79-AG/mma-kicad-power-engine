@@ -26,9 +26,11 @@ def export_step_and_renders(
     width: int = 1920,
     height: int = 1080,
     kicad_cli: str | None = None,
-    timeout_s: float = 180.0,
+    timeout_s: float | None = None,
 ) -> RenderBundle:
     """Export .STEP model and iso_top, top, bottom 1920x1080 PNG renders."""
+    from mma_pcb_engine.safe_runner import run_command_safe
+
     cli = find_kicad_cli(kicad_cli)
     pcb = Path(pcb_path).resolve()
     out = Path(out_dir).resolve()
@@ -39,7 +41,7 @@ def export_step_and_renders(
     top_path = out / f"{prefix}_top.png"
     bottom_path = out / f"{prefix}_bottom.png"
 
-    subprocess.run(
+    step_res = run_command_safe(
         [
             cli,
             "pcb",
@@ -50,11 +52,15 @@ def export_step_and_renders(
             str(step_path),
             str(pcb),
         ],
-        check=True,
-        timeout=timeout_s,
-        capture_output=True,
-        text=True,
+        step_name="kicad-cli export step",
+        hang_timeout_s=timeout_s,
+        watch_paths=(step_path,),
+        emit_heartbeat=True,
     )
+    if step_res.returncode != 0:
+        raise subprocess.CalledProcessError(
+            step_res.returncode, list(step_res.command), step_res.stdout, step_res.stderr
+        )
 
     views = [
         (iso_path, ["--side", "top", "--rotate", "-35,0,35", "--zoom", "0.9"]),
@@ -62,7 +68,7 @@ def export_step_and_renders(
         (bottom_path, ["--side", "bottom", "--zoom", "0.95"]),
     ]
     for target_png, view_args in views:
-        subprocess.run(
+        png_res = run_command_safe(
             [
                 cli,
                 "pcb",
@@ -80,11 +86,15 @@ def export_step_and_renders(
                 str(target_png),
                 str(pcb),
             ],
-            check=True,
-            timeout=timeout_s,
-            capture_output=True,
-            text=True,
+            step_name=f"kicad-cli render {target_png.name}",
+            hang_timeout_s=timeout_s,
+            watch_paths=(target_png,),
+            emit_heartbeat=True,
         )
+        if png_res.returncode != 0:
+            raise subprocess.CalledProcessError(
+                png_res.returncode, list(png_res.command), png_res.stdout, png_res.stderr
+            )
 
     return RenderBundle(
         step_path=step_path,

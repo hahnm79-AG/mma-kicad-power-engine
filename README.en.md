@@ -1,43 +1,53 @@
-# M.M.A. KiCad Power Engine
+# M.M.A. KiCad Power Engine (`v1.0.0`)
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-134E21.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-F5CC00.svg)](#quick-start)
-[![KiCad](https://img.shields.io/badge/KiCad-10.0-134E21.svg)](#architecture)
-[![CI](https://img.shields.io/badge/Tests-pytest-134E21.svg)](.github/workflows/ci_pytest.yml)
+Free, open-source **Fail-Closed validation engine (G1–G10)** and 1-command manufacturing export pipeline for **industrial & automotive/agricultural 4-layer, 2 oz heavy-copper power PCBs (up to 70 A) in KiCad 10**.
 
-> **Versão em Português:** [README.md](README.md)
-
-Deterministic open-source automation engine for industrial **4-layer, `2 oz` heavy-copper power PCBs** in **KiCad 10**, built by **M.M.A. Maquinas Agricolas** (Passo Fundo/RS, Brazil) for agricultural and industrial electronics.
+> **Safety Guarantee:** The default `--audit-only` mode is **100% read-only** (never modifies any board file). Anti-Silent-Zero policy: no gate can ever return `PASS` with `items_checked == 0`.
 
 ---
 
-## Key Capabilities
+## The 10 Fail-Closed Gates (G1–G10)
 
-- **Anti-Zombie FreeRouting Runner (`freerouting_safe.py`)**: Uses `subprocess.Popen` with process-tree termination (`taskkill /F /T /PID` on Windows, `os.killpg` on Linux) on timeouts, exceptions, and `finally`.
-- **Native DSN NetClass Preservation (`dsn_patcher.py`)**: Protects internal planes `In1.Cu`/`In2.Cu` as `(type power)` and preserves `Power_HV`/`Power_LV` clearances via single-pin stubs (`__pstub_*`).
-- **Heavy-Copper Backbone (`heavy_copper.py`)**: Clusters orphan high-current pads (`Y <= 25 mm`), segregates `local_clearance` per domain (`GND`, `Power_LV`, `Power_HV`), bridges duplicate non-GND SMD pads, and builds chained `locked` `B.Cu` backbones.
-- **Safe Plane Fanout (`plane_fanout.py`)**: Pre-route `locked` fanout vias respecting `RuleArea` keepouts and `ISLAND_REMOVAL_MODE_ALWAYS`.
-- **Zero-Tolerance Gate (`kicad_gate.py`)**: Binary `PASS/FAIL` gate requiring `ERC 0/0`, `DRC 0`, and `unconnected 0` via `kicad-cli`.
-- **3D Renders & Manufacturing (`render_3d.py`, `manufacturing/`)**: Automated `.STEP` + `1920x1080` raytraced renders, plus ready-to-use **KiKit** (`2x2` panel) and **KiBot** (JLCPCB/PCBWay Gerbers, Drill, BOM, CPL, iBOM) configs.
+| Gate | What it validates | Standards / References |
+|---|---|---|
+| **G1 — ERC / DRC / LVS** | ERC, DRC (`--severity-all --refill-zones`), schematic/netlist↔PCB parity | KiCad 10 CLI, IPC-6012 Class 3 |
+| **G2 — BOM & Supply Chain** | Forbidden placeholders (`TBD`, `TODO`, `VALIDAR_LCSC`), MPN, footprint, value | NASA-STD-8739 |
+| **G3 — IPC-2152 Physics** | Trace width × current × ΔT (2 oz copper, ΔT ≤ 20 °C, Tamb 85 °C) | IPC-2152 |
+| **G4 — Netlist Linter** | HV→MCU back-powering, CAN 120 Ω termination (internal or declared external), I2C pull-ups | ISO 11898-2, Hartley, Ott |
+| **G5 — DfX Yield & Mechanical** | MLCC ≥ 3.0 mm from edges/M3 holes, fiducials, VIPPO, Class 3 annular ring (50/25 µm) | IPC-6012 Class 3, IPC-7351, IPC-4761 |
+| **G6 — EMC / ESD / Isolation** | ESD stub ≤ 1.5 mm (flow-through), GND return vias ≤ 1.5 mm, clearance/creepage | Henry Ott, Rick Hartley, IPC-2221B, ISO 16750-2 |
+| **G7 — Derating & PVT** | MLCC (≤ 50%), electrolytic (≤ 65%), MOSFET Vds, Tj ≤ 105 °C, forbidden dielectrics | NASA EEE-INST-002, AEC-Q200 |
+| **G8 — SPICE / PVT 8-Corners** | 8-corner PVT (voltage, temperature, tolerance) on ADC dividers & MOSFETs | NASA WCA, LTspice / ngspice |
+| **G9 — SI / Diff Impedance** | Differential impedance for CAN (120 Ω), USB (90 Ω), ETH (100 Ω) and skew | IPC-2141, Bogatin, Johnson |
+| **G10 — Independent CAM LVS** | Copper zone fill check (`filled_polygon`) + independent IPC-D-356A LVS | Valor NPI / CAM350 (Zero Self-Grading) |
+
+### Explicit Gate Statuses
+- **`PASS`**: `items_checked > 0` and zero blocking findings.
+- **`FAIL`**: actionable defect with exact location, measured vs. limit, and corrective action.
+- **`UNEVALUABLE`**: missing input (`current_map.json` / `op_spec.json`) or external tool — never passes blindly.
 
 ---
 
-## Demo 4L `2 oz` Board (`examples/demo_power_4l_2oz/`)
-
-| Isometric | Top (`F.Cu`) | Bottom (`B.Cu`) |
-| :---: | :---: | :---: |
-| ![Demo Iso](docs/assets/demo_iso.png) | ![Demo Top](docs/assets/demo_top.png) | ![Demo Bottom](docs/assets/demo_bottom.png) |
-
----
-
-## Quick Start
+## Quickstart (Windows PowerShell & Linux)
 
 ```bash
-pip install -e ".[dev]"
-pytest
-mma-pcb gate examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb
+git clone https://github.com/mma-agro/mma-kicad-power-engine.git
+cd mma-kicad-power-engine
+python -m venv .venv
+# Windows: .\.venv\Scripts\pip.exe install -e ".[dev]"
+# Linux:   source .venv/bin/activate && pip install -e ".[dev]"
+
+mma-pcb doctor
+mma-pcb audit --audit-only --board-dir examples/demo_power_4l_2oz --out-dir reports/audit_demo
+mma-pcb audit --audit-only --with-tier1 --board-dir examples/demo_power_4l_2oz --out-dir reports/audit_demo
+mma-pcb audit --fix-safe   --board-dir examples/demo_power_4l_2oz --out-dir reports/fix_demo
+mma-pcb fab examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb --out reports/fab_demo
 ```
 
-## License
+Optional Tier-1 flags (zero heavy external dependencies required):
+- `--with-thermal`: pure-Python 2D finite-difference electrothermal & IR-drop report (`thermal_2d_report.md`/`.json`);
+- `--with-pof`: Physics of Failure (Engelmaier / IPC-9701 + ISO 16750-3 vibration screen, `pof_reliability_report.md`/`.json`);
+- `--with-tier1`: enables `--with-thermal`, `--with-pof`, and OpenEMS 3D EM bridge (optional on Linux/WSL2; returns honest `UNEVALUABLE` when not installed).
 
-Apache-2.0 — see [LICENSE](LICENSE).
+## Contributing
+Test it on your KiCad 10 board and open an Issue with your `mma-pcb doctor` output!

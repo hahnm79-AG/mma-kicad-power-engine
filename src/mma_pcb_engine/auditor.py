@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from mma_pcb_engine.cam_lvs_gate import check_copper_zones_filled, run_cam_lvs_gate
 from mma_pcb_engine.derating_engine import run_derating_gate
 from mma_pcb_engine.dfx_yield_gate import run_dfx_yield_gate
 from mma_pcb_engine.em_si_gate import run_em_si_gate
@@ -19,14 +21,28 @@ from mma_pcb_engine.ipc2152 import (
     audit_ipc2152_pcb,
     extract_pcb_net_min_widths_mm,
 )
-from mma_pcb_engine.kicad_gate import GateReport, run_kicad_gate
+from mma_pcb_engine.kicad_gate import GateReport, find_kicad_cli, run_kicad_gate
 from mma_pcb_engine.netlist_linter import (
     infer_net_voltage_v,
     lint_netlist,
     parse_kicad_pcb_to_netlist,
 )
 from mma_pcb_engine.profile_loader import MissionProfile, load_profile, validate_stage
+from mma_pcb_engine.safe_runner import run_command_safe
 from mma_pcb_engine.spice_pvt_engine import run_spice_pvt_gate
+
+ALL_GATE_NAMES: tuple[str, ...] = (
+    "G1_ERC_DRC_PARITY",
+    "G2_BOM_SUPPLY_CHAIN",
+    "G3_PHYSICS_IPC2152",
+    "G4_NETLIST_LINTER",
+    "G5_DFX_YIELD_MECHANICAL",
+    "G6_EMC_ESD_ISOLATION",
+    "G7_DERATING_PVT",
+    "G8_SPICE_PVT",
+    "G9_EM_SI_IMPEDANCE",
+    "G10_CAM_LVS",
+)
 
 _MANDATORY_COVERAGE_GATES: tuple[str, ...] = (
     "G3_PHYSICS_IPC2152",
@@ -47,6 +63,14 @@ class AuditFinding:
     standard: str
     blocking: bool
     location: str = ""
+    valor_medido: str = ""
+    limite_norma: str = ""
+    fonte_norma: str = ""
+    acao_corretiva: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.fonte_norma and self.standard:
+            object.__setattr__(self, "fonte_norma", self.standard)
 
 
 @dataclass(frozen=True)
@@ -68,6 +92,7 @@ class AuditResult:
     report_json_path: str
     report_md_path: str
     hw_contract_path: str
+    gate_statuses: dict[str, str] | None = None
 
 
 def _discover_board_files(board_dir: Path) -> tuple[Path | None, Path | None, Path | None]:
@@ -338,16 +363,13 @@ def run_board_audit(
                 )
             )
 
+    _g1_checks_ran = 0
+    if pcb_path is not None:
+        _g1_checks_ran = 1  # DRC executed
+        if sch_path is not None or net_path is not None:
+            _g1_checks_ran += 1  # ERC or LVS parity executed
     coverage["G1_ERC_DRC_PARITY"] = {
-        "items_checked": int(
-            (g1_dict.get("drc_violations") or 0)
-            + (g1_dict.get("drc_unconnected") or 0)
-            + (g1_dict.get("erc_errors") or 0)
-            + (g1_dict.get("erc_warnings") or 0)
-            + (g1_dict.get("drc_warnings") or 0)
-        )
-        if pcb_path is not None
-        else 0,
+        "items_checked": _g1_checks_ran,
         "coverage_details": {
             "pcb_present": pcb_path is not None,
             "schematic_present": sch_path is not None,
@@ -381,8 +403,13 @@ def run_board_audit(
 
     # Gate G3-MVP: IPC-2152 Power Trace Width vs Current
     merged_currents: dict[str, float] = {}
-    if current_map_path is not None:
-        raw_map = json.loads(Path(current_map_path).read_text(encoding="utf-8-sig"))
+    effective_current_map_path = current_map_path
+    if effective_current_map_path is None:
+        auto_cm = bdir / "current_map.json"
+        if auto_cm.exists():
+            effective_current_map_path = auto_cm
+    if effective_current_map_path is not None:
+        raw_map = json.loads(Path(effective_current_map_path).read_text(encoding="utf-8-sig"))
         for k, v in raw_map.items():
             merged_currents[str(k)] = float(v)
     if current_map:
@@ -456,10 +483,26 @@ def run_board_audit(
         },
     }
 
+    # Pre-load op_spec (auto-discovered or CLI-supplied) so G4, G7, G8 share it
+    merged_op_spec: dict[str, Any] = {}
+    effective_op_spec_path = op_spec_path
+    if effective_op_spec_path is None:
+        auto_op = bdir / "op_spec.json"
+        if auto_op.exists():
+            effective_op_spec_path = auto_op
+    if effective_op_spec_path is not None:
+        merged_op_spec.update(
+            json.loads(Path(effective_op_spec_path).read_text(encoding="utf-8-sig"))
+        )
+    if op_spec:
+        merged_op_spec.update(op_spec)
+
     # Gate G4: Netlist Linter (Domain 15)
     if pcb_path is not None:
         netlist_model = parse_kicad_pcb_to_netlist(pcb_path)
-        g4_findings = lint_netlist(netlist_model, profile, stage=stage_norm)
+        g4_findings = lint_netlist(
+            netlist_model, profile, stage=stage_norm, op_spec=merged_op_spec or None
+        )
         for gf in g4_findings:
             findings.append(
                 AuditFinding(
@@ -524,11 +567,6 @@ def run_board_audit(
             exit_code = ExitCode.FAIL_EMC_ESD_ISOLATION
 
     # Gate G7: NASA EEE-INST-002 Derating & PVT Corners (Domains 3 & 18)
-    merged_op_spec: dict[str, Any] = {}
-    if op_spec_path is not None:
-        merged_op_spec.update(json.loads(Path(op_spec_path).read_text(encoding="utf-8-sig")))
-    if op_spec:
-        merged_op_spec.update(op_spec)
     g7_cov: dict[str, Any] = {}
     _pcb_components: dict[str, tuple[str, str]] = {}
     _rail_voltage: dict[str, float] = {}
@@ -626,6 +664,91 @@ def run_board_audit(
         if any(sf.blocking for sf in g9_summary.findings) and exit_code == ExitCode.PASS:
             exit_code = ExitCode.FAIL_EM_SI_IMPEDANCE
 
+    # Gate G10: Independent CAM LVS (IPC-D-356A) & Zone-Fill Guard (read-only temp export)
+    g10_items = 0
+    g10_details: dict[str, Any] = {
+        "zone_fill_checked": False,
+        "ipcd356_exported": False,
+        "ipcd356_nets_parsed": 0,
+        "ipcd356_pins_parsed": 0,
+        "schematic_nets_parsed": 0,
+    }
+    if pcb_path is not None:
+        zone_findings = check_copper_zones_filled(pcb_path)
+        g10_details["zone_fill_checked"] = True
+        g10_items += 1
+        for zf in zone_findings:
+            findings.append(
+                AuditFinding(
+                    severity=zf.severity,
+                    gate="G10_CAM_LVS",
+                    code=zf.code,
+                    message=zf.message,
+                    standard=zf.standard,
+                    blocking=zf.blocking,
+                    location=zf.location,
+                    acao_corretiva="Pressionar B / Refill All Zones no KiCad (ou kicad-cli --refill-zones).",
+                )
+            )
+            if zf.blocking and exit_code == ExitCode.PASS:
+                exit_code = ExitCode.FAIL_DRC_OR_PARITY
+
+        if net_path is not None and net_path.exists():
+            try:
+                cli_bin = find_kicad_cli()
+                with tempfile.TemporaryDirectory(prefix="mma_g10_ipcd356_") as td_g10:
+                    d356_path = Path(td_g10) / f"{pcb_path.stem}.d356"
+                    exp_res = run_command_safe(
+                        [
+                            cli_bin,
+                            "pcb",
+                            "export",
+                            "ipcd356",
+                            "--output",
+                            str(d356_path),
+                            str(pcb_path),
+                        ],
+                        step_name=f"kicad-cli export ipcd356 ({pcb_path.name})",
+                        hang_timeout_s=None,
+                        watch_paths=(d356_path,),
+                    )
+                    if exp_res.returncode == 0 and d356_path.exists():
+                        g10_details["ipcd356_exported"] = True
+                        from mma_pcb_engine.lvs_checker import parse_kicad_netlist
+
+                        _sch_model = parse_kicad_netlist(net_path)
+                        _sch_nets: dict[str, set[tuple[str, str]]] = {}
+                        for (ref, pin), nname in _sch_model.pin_to_net.items():
+                            _sch_nets.setdefault(nname, set()).add((ref, pin))
+                        g10_rep = run_cam_lvs_gate(d356_path, _sch_nets)
+                        g10_details["ipcd356_nets_parsed"] = g10_rep.ipcd356_nets_parsed
+                        g10_details["ipcd356_pins_parsed"] = g10_rep.ipcd356_pins_parsed
+                        g10_details["schematic_nets_parsed"] = g10_rep.schematic_nets_parsed
+                        g10_items += g10_rep.ipcd356_pins_parsed
+                        for cf in g10_rep.findings:
+                            if cf.code == "CAM_UNFILLED_COPPER_ZONE":
+                                continue
+                            findings.append(
+                                AuditFinding(
+                                    severity=cf.severity,
+                                    gate="G10_CAM_LVS",
+                                    code=cf.code,
+                                    message=cf.message,
+                                    standard=cf.standard,
+                                    blocking=cf.blocking,
+                                    location=cf.location,
+                                    acao_corretiva="Sync schematic/netlist with PCB footprints and re-export IPC-D-356A.",
+                                )
+                            )
+                            if cf.blocking and exit_code == ExitCode.PASS:
+                                exit_code = ExitCode.FAIL_DRC_OR_PARITY
+            except FileNotFoundError:
+                pass
+    coverage["G10_CAM_LVS"] = {
+        "items_checked": g10_items,
+        "coverage_details": g10_details,
+    }
+
     # Fail-closed guard against silent zeros: a gate that reports no violations while
     # having inspected nothing is a blind spot, never a pass. Only raised when the board
     # actually holds something to inspect.
@@ -666,6 +789,29 @@ def run_board_audit(
         net_path=net_path,
     )
 
+    # Compute explicit per-gate status (PASS / FAIL / UNEVALUABLE) with Anti-Silent-Zero
+    # Global invariant: ANY P0 or blocking finding in a gate MUST force status == "FAIL".
+    gate_statuses: dict[str, str] = {}
+    for gname in ALL_GATE_NAMES:
+        g_prefix = gname.split("_", 1)[0] + "_"
+        g_findings = [
+            f for f in findings if f.gate == gname or f.gate.startswith(g_prefix)
+        ]
+        g_has_p0_or_blocking = any(
+            f.blocking or f.severity == "P0" for f in g_findings
+        )
+        cov = coverage.get(gname) or {}
+        g_items = int(cov.get("items_checked", 0) or 0)
+        if g_has_p0_or_blocking:
+            gate_statuses[gname] = "FAIL"
+        elif g_items <= 0:
+            gate_statuses[gname] = "UNEVALUABLE"
+        else:
+            gate_statuses[gname] = "PASS"
+
+    # Sort findings deterministically for bit-identical repeatability
+    findings.sort(key=lambda f: (f.gate, f.severity, f.code, f.location, f.message))
+
     p0_count = sum(1 for f in findings if f.severity == "P0")
     p1_count = sum(1 for f in findings if f.severity == "P1")
     p2_count = sum(1 for f in findings if f.severity == "P2")
@@ -691,6 +837,7 @@ def run_board_audit(
         report_json_path=str(report_json_path),
         report_md_path=str(report_md_path),
         hw_contract_path=str(hw_contract_path),
+        gate_statuses=gate_statuses,
     )
 
     payload = asdict(result)

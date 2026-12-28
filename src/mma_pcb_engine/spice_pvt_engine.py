@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,15 +127,15 @@ def _run_ngspice_divider_corner(
         ".endc\n"
         ".end\n"
     )
+    from mma_pcb_engine.safe_runner import run_command_safe
+
     with tempfile.TemporaryDirectory(prefix="mma_ngspice_") as td:
         cir = Path(td) / "corner.cir"
         cir.write_text(netlist, encoding="utf-8")
-        proc = subprocess.run(
+        proc = run_command_safe(
             [ngspice_bin, "-b", str(cir)],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=15.0,
+            step_name="ngspice-corner",
+            hang_timeout_s=None,
         )
         if proc.returncode != 0:
             return None

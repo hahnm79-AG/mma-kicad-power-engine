@@ -1,106 +1,77 @@
-# M.M.A. KiCad Power Engine
+# M.M.A. KiCad Power Engine (`v1.0.0`)
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-134E21.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-F5CC00.svg)](#inicio-rapido)
-[![KiCad](https://img.shields.io/badge/KiCad-10.0-134E21.svg)](#arquitetura)
-[![CI](https://img.shields.io/badge/Tests-pytest-134E21.svg)](.github/workflows/ci_pytest.yml)
+Ferramenta **open-source gratuita** de auditoria, validação Fail-Closed (**G1–G10**) e exportação de fabricação em 1 comando para **PCBs industriais e automotivas/agrícolas de potência no KiCad 10** (4 camadas, cobre pesado 2 oz, até 70 A).
 
-> **English version:** [README.en.md](README.en.md)
-
-Motor determinístico open-source para automação de PCBs industriais de potência (**4 camadas, cobre pesado `2 oz`, até 70 A**) no **KiCad 10**, desenvolvido pela **M.M.A. Máquinas Agrícolas** (Passo Fundo/RS) para acelerar o ciclo entre layout, autoroteamento seguro, validação zero-defeito e fabricação (KiKit + KiBot).
+> **Garantia de Segurança:** o modo padrão `--audit-only` é **100% somente leitura** (nunca altera arquivos da sua placa). Nenhum gate pode retornar `PASS` com `items_checked == 0` (Anti-Zero-Silencioso).
 
 ---
 
-## Por que este motor existe?
+## Os 10 Gates Fail-Closed (G1–G10)
 
-Projetar placas de potência 4 camadas (`2 oz`) com autoroteamento tradicional costuma falhar por 4 motivos clássicos:
-1. **Processos `java.exe` zumbis** no Windows quando o FreeRouting estoura timeout.
-2. **Fatiamento de planos internos (`In1.Cu` / `In2.Cu`)** por trilhas de sinal.
-3. **Perda de NetClass (`Power_HV` / `Power_LV`)** quando pads de planos são removidos do ratsnest no `.dsn`.
-4. **Ilhas de cobre e pads órfãos** em trilhas de alta corrente (`B.Cu` / `In2.Cu`).
+| Gate | O que valida | Normas / Referências |
+|---|---|---|
+| **G1 — ERC / DRC / LVS** | ERC, DRC (`--severity-all --refill-zones`), paridade esquemático/netlist↔PCB | KiCad 10 CLI, IPC-6012 Classe 3 |
+| **G2 — BOM & Supply Chain** | Marcadores proibidos (`TBD`, `TODO`, `VALIDAR_LCSC`), MPN, footprint e valor | NASA-STD-8739, BOM Lifecycle |
+| **G3 — Física IPC-2152** | Largura de trilha × corrente × ΔT (2 oz, ΔT ≤ 20 °C, Tamb 85 °C) | IPC-2152 |
+| **G4 — Netlist Linter** | Back-powering HV→MCU, terminação CAN 120 Ω (interna ou externa declarada), pull-ups I2C | ISO 11898-2, Hartley, Ott |
+| **G5 — DfX Yield & Mecânica** | MLCC ≥ 3,0 mm de bordas/M3, fiduciais, VIPPO, anel anular Classe 3 (50/25 µm), aspect ratio | IPC-6012 Classe 3, IPC-7351, IPC-4761 |
+| **G6 — EMC / ESD / Isolação** | Stub ESD ≤ 1,5 mm (flow-through), vias de retorno GND ≤ 1,5 mm, clearance/creepage | Henry Ott, Rick Hartley, IPC-2221B, ISO 16750-2 |
+| **G7 — Derating & PVT** | Derating MLCC (≤ 50%), eletrolítico (≤ 65%), MOSFET Vds, Tj ≤ 105 °C, dielétricos proibidos | NASA EEE-INST-002, AEC-Q200 |
+| **G8 — SPICE / PVT 8-Corners** | 8 corners PVT (tensão, temperatura, tolerância) em divisores ADC e MOSFETs | NASA WCA, LTspice / ngspice |
+| **G9 — SI / Impedância Diferencial** | Impedância diferencial CAN (120 Ω), USB (90 Ω), ETH (100 Ω) e skew | IPC-2141, Eric Bogatin, Howard Johnson |
+| **G10 — CAM LVS Independente** | Zonas de cobre preenchidas (`filled_polygon`) + LVS independente via IPC-D-356A | Valor NPI / CAM350 (Zero Self-Grading) |
 
-O `mma-kicad-power-engine` (`v1.0.0`) resolve esses 4 gargalos com regras determinísticas, **9 Gates Fail-Closed (G1–G9)** e compatibilidade Windows/Linux:
-
-- **G1 (ERC/DRC/LVS):** KiCad `--severity-all --refill-zones --schematic-parity` + **LVS independente para SKiDL/code-first** (`.net` vs `.kicad_pcb` com 100% de paridade de pinos/nets).
-- **G2 (BOM/Supply Chain):** Bloqueio de placeholders (`VALIDAR_LCSC`, `TBD`) e campos obrigatórios de MPN/Footprint.
-- **G3 (Física IPC-2152):** Verificação determinística de largura de trilha vs corrente e $\Delta T$ em cobre pesado (`2 oz`).
-- **G4 (Netlist Linter):** Detecção de back-powering (12 V → 3,3 V), pinos flutuantes e conflitos de domínio.
-- **G5 (Apple/Tier-1 DfX):** Estresse mecânico em MLCCs perto de bordas/furos M3, bloqueio VIPPO (IPC-4761 Type VII), anel anular Classe 3 e fiduciais.
-- **G6 (EMC/ESD/Isolamento):** ESD Zero-Stub, via stitching de retorno e moats de isolação galvânica.
-- **G7 (Derating NASA EEE-INST-002):** Derating de tensão/potência/temperatura por perfil de missão (`agro_automotive_class3`, `industrial_class2`, `aerospace_dal_a`, `medical_iec60601`).
-- **G8 (PVT/SPICE 8 Cantos):** Análise de 8 cantos PVT com auto-detecção de `ngspice`/`LTspice` e fallback analítico fail-closed.
-- **G9 (SI/Impedância/EM):** Impedância diferencial (Hammerstad-Jensen / IPC-2141 para CAN 120 Ω / USB 90 Ω), length skew e gancho opcional `gerber2ems`/`openEMS`.
-- **Codegen C/C++ (`mma-pcb codegen-c`):** Gera `board_pins_generated.h` + `MMA_VERIFY_HW_CONTRACT_HASH` (`static_assert` SHA-256).
-- **Placa do Zero (`mma-pcb build-from-spec`):** Gera `.net` + `.kicad_pcb` a partir de YAML declarativo com auto-auditoria G1–G9.
-- **Diagnóstico (`mma-pcb doctor`):** Verifica `.venv`, `PyYAML` (automático via wheel), perfis YAML embutidos e binários EDA.
+### Entendendo os 3 Status
+- **`PASS`**: gate executou com `items_checked > 0` e zero violações bloqueantes.
+- **`FAIL`**: violação real encontrada com componente/rede/coordenada, valor medido vs. limite e ação corretiva.
+- **`UNEVALUABLE`**: faltou arquivo, especificação (`current_map.json` / `op_spec.json`) ou ferramenta externa — o motor **nunca** aprova no escuro.
 
 ---
 
-## Placa Demo Didática (`4L · 2 oz · 100×80 mm`)
+## Quickstart (Windows PowerShell e Linux)
 
-Incluímos uma placa sintética 100% original em `examples/demo_power_4l_2oz/` (MCU + entrada 24 V + relé de carga 30 A + barramento CAN genérico) validada com `0` violações DRC:
-
-| Vista Isométrica | Topo (`F.Cu`) | Base (`B.Cu`) |
-| :---: | :---: | :---: |
-| ![Demo Iso](docs/assets/demo_iso.png) | ![Demo Top](docs/assets/demo_top.png) | ![Demo Bottom](docs/assets/demo_bottom.png) |
-
----
-
-## Arquitetura
-
-- `freerouting_safe.py` — Runner anti-zumbi (`subprocess.Popen` + `taskkill /F /T /PID` no Windows / `os.killpg` no Linux).
-- `dsn_patcher.py` — Preservação nativa de NetClass por pino-stub (`__pstub_*`) + proteção `(type power)` em `In1.Cu`/`In2.Cu`.
-- `heavy_copper.py` — Clusterização `Y <= 25 mm`, segregação de `local_clearance` (`GND`, `Power_LV`, `Power_HV`), união de pads SMD duplicados e espinha dorsal encadeada `locked` em `B.Cu`.
-- `plane_fanout.py` — Fanout `locked` respeitando `RuleArea` + `ISLAND_REMOVAL_MODE_ALWAYS`.
-- `kicad_gate.py` — Portão binário `0/0/0/0` via `kicad-cli`.
-- `render_3d.py` — Exportação `.STEP` + 3 vistas `1920×1080` (`iso_top`, `top`, `bottom`).
-- `memory_telemetry.py` — Telemetria JSONL + perfil automático respeitando pisos rígidos IPC.
-- `manufacturing/` — Integração declarativa **KiBot** (`kibot_industrial_4l.yaml`) + panelização **KiKit** (`kikit_panel_4l.json`, painel `2×2`).
-
----
-
-## Início Rápido (Instalação Limpa via `.venv` + `pip`)
-
-O `pip` instala automaticamente todas as dependências Python (`pyyaml>=6.0`) e os perfis YAML embutidos (`profiles/*.yaml`):
-
-```powershell
-# 1. Criar ambiente virtual isolado (recomendado)
+### 1. Instalação
+```bash
+git clone https://github.com/mma-agro/mma-kicad-power-engine.git
+cd mma-kicad-power-engine
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# 2. Instalar direto do GitHub (ou modo editável local: pip install -e ".[dev]")
-pip install git+https://github.com/hahnm79-AG/mma-kicad-power-engine.git
-
-# 3. Diagnosticar ambiente, perfis YAML e binários externos
-python -m mma_pcb_engine doctor
 ```
 
-> **Dependências automáticas vs. binários externos:**
-> - **Automático via `pip`:** `PyYAML>=6.0` e todos os perfis de missão (`agro_automotive_class3`, `industrial_class2`, `aerospace_dal_a`, `medical_iec60601`).
-> - **Binário externo obrigatório para ERC/DRC/Render (Gate G1):** **KiCad 8/9/10** (`kicad-cli`, descoberto automaticamente em `C:\Program Files\KiCad\*\bin\kicad-cli.exe` no Windows ou via `PATH`).
-> - **Binários opcionais (apenas subcomando `fab`):** `kikit` e `kibot`.
+- **Windows (PowerShell):** `.\.venv\Scripts\pip.exe install -e ".[dev]"`
+- **Linux / macOS:** `source .venv/bin/activate && pip install -e ".[dev]"`
 
-### Comandos CLI (`mma-pcb` ou `python -m mma_pcb_engine`)
+### 2. Verificar Ambiente (`doctor`)
+```bash
+mma-pcb doctor
+```
+
+### 3. Auditar Placa Demo (Somente Leitura — `--audit-only`)
+```bash
+mma-pcb audit --audit-only --board-dir examples/demo_power_4l_2oz --out-dir reports/audit_demo
+```
+
+**Flags opcionais Tier-1 (sem dependências pesadas):**
+- `--with-thermal`: gera mapa eletrotérmico 2D (diferenças finitas em Python puro) + IR-drop (`thermal_2d_report.md`/`.json`);
+- `--with-pof`: gera triagem Physics of Failure (Engelmaier / IPC-9701 + vibração ISO 16750-3 para componentes pesados, `pof_reliability_report.md`/`.json`);
+- `--with-tier1`: ativa `--with-thermal`, `--with-pof` e consulta a ponte EM 3D OpenEMS (opcional via Linux/WSL2; retorna `UNEVALUABLE` limpo se não instalado).
 
 ```bash
-# 1. Diagnóstico do ambiente (imune a erro de PATH no Windows)
-python -m mma_pcb_engine doctor
+mma-pcb audit --audit-only --with-tier1 --board-dir examples/demo_power_4l_2oz --out-dir reports/audit_demo
+```
 
-# 2. Auditoria Classe 3 somente-leitura (Gates G1 a G7 + contrato HW/FW SHA-256)
-python -m mma_pcb_engine audit --board-dir ./minha_placa --profile agro_automotive_class3 --stage dvt --out-dir ./audit_out
+### 4. Correção Assistida Transacional (`--fix-safe`)
+Cria snapshot atômico, aplica apenas correções determinísticas válidas, re-audita imediatamente e executa **rollback automático** em caso de regressão ou ciclo (`LOOP_DETECTED`):
+```bash
+mma-pcb audit --fix-safe --board-dir examples/demo_power_4l_2oz --out-dir reports/fix_demo
+```
 
-# 3. Rodar portão binário ERC/DRC zero-tolerância
-mma-pcb gate examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb
-
-# 4. Exportar STEP + 3 vistas 1920x1080
-mma-pcb render examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb --out docs/assets
-
-# 5. Gerar pacote de fabricação (KiKit + KiBot)
-mma-pcb fab examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb --out fab_out
+### 5. Pacote Completo de Fabricação em 1 Comando
+Exporta Gerbers (4 camadas + Máscara + Silk + Edge.Cuts), Excellon Drill, IPC-D-356A, BOM, CPL e STEP 3D (via KiKit/KiBot ou nativamente via `kicad-cli` 10):
+```bash
+mma-pcb fab examples/demo_power_4l_2oz/demo_power_4l_2oz.kicad_pcb --out reports/fab_demo
 ```
 
 ---
 
-## Licença
-
-Distribuído sob a licença **Apache-2.0**. Consulte [LICENSE](LICENSE).
+## Contribua e Teste na Sua Placa
+Encontrou um bug, falso positivo ou quer sugerir um novo gate? Abra uma [Issue](.github/ISSUE_TEMPLATE/bug_report.yml) anexando a saída do `mma-pcb doctor`.

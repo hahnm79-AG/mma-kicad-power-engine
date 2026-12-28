@@ -6,7 +6,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,13 +75,23 @@ def run_freerouting_safe(
     jar_path: str | Path,
     dsn_path: str | Path,
     ses_path: str | Path,
-    timeout_s: float = 240.0,
+    timeout_s: float | None = None,
     max_passes: int = 10,
     java_exe: str = "java",
     extra_args: Sequence[str] = (),
     cwd: str | Path | None = None,
+    *,
+    hang_timeout_s: float | None = None,
+    emit_heartbeat: bool = True,
 ) -> FreeRoutingResult:
-    """Execute FreeRouting with guaranteed process-tree cleanup on timeout or error."""
+    """Execute FreeRouting with streaming I/O, heartbeat, and guaranteed process-tree cleanup.
+
+    No arbitrary wall-clock cutoff: ``hang_timeout_s`` (or legacy ``timeout_s`` if
+    explicitly supplied) only triggers when FreeRouting produces zero stdout/stderr
+    output AND zero changes to ``ses_path`` for that duration.
+    """
+    from mma_pcb_engine.safe_runner import run_command_safe
+
     jar = Path(jar_path)
     dsn = Path(dsn_path)
     ses = Path(ses_path)
@@ -95,56 +104,33 @@ def run_freerouting_safe(
         extra_args=extra_args,
     )
 
-    popen_kwargs: dict[str, object] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "cwd": str(cwd) if cwd else None,
-    }
-    if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-
-    t0 = time.monotonic()
-    proc: subprocess.Popen[str] | None = None
-    timed_out = False
-    stdout = ""
-    stderr = ""
-    returncode = -1
-
+    effective_hang = hang_timeout_s if hang_timeout_s is not None else timeout_s
     try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-            returncode = proc.returncode if proc.returncode is not None else -1
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            terminate_process_tree(proc.pid)
-            try:
-                stdout, stderr = proc.communicate(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                stdout, stderr = "", "Timed out while collecting output after kill."
-            returncode = -9
+        res = run_command_safe(
+            cmd,
+            cwd=cwd,
+            step_name=f"freerouting({dsn.name})",
+            heartbeat_interval_s=10.0,
+            hang_timeout_s=effective_hang,
+            watch_paths=(ses,),
+            emit_heartbeat=emit_heartbeat,
+        )
     except OSError as exc:
-        stderr = f"Failed to launch FreeRouting: {exc}"
-        returncode = -1
-    finally:
-        if proc is not None and proc.poll() is None:
-            terminate_process_tree(proc.pid)
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                pass
+        return FreeRoutingResult(
+            returncode=-1,
+            elapsed_s=0.0,
+            timed_out=False,
+            stdout="",
+            stderr=f"Failed to launch FreeRouting: {exc}",
+            ses_exists=ses.exists() and ses.stat().st_size > 0,
+        )
 
-    elapsed_s = round(time.monotonic() - t0, 3)
     return FreeRoutingResult(
-        returncode=returncode,
-        elapsed_s=elapsed_s,
-        timed_out=timed_out,
-        stdout=stdout,
-        stderr=stderr,
+        returncode=res.returncode,
+        elapsed_s=res.elapsed_s,
+        timed_out=res.hung,
+        stdout=res.stdout,
+        stderr=res.stderr,
         ses_exists=ses.exists() and ses.stat().st_size > 0,
     )
 

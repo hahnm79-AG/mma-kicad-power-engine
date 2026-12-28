@@ -9,7 +9,7 @@ from pathlib import Path
 from mma_pcb_engine.kicad_net_syntax import build_net_id_map, resolve_net_name
 from mma_pcb_engine.profile_loader import MissionProfile
 
-_MCU_TOKENS = ("ESP32", "STM32", "RP2040", "ATMEGA", "NRF52", "PIC", "MCU")
+_MCU_TOKENS = ("ESP32", "STM32", "RP2040", "ATMEGA", "NRF52", "PIC1", "PIC2", "PIC3", "DSPIC", "MCU")
 _CAN_XCVR_TOKENS = ("TJA105", "SN65HVD", "MCP2551", "MCP2562", "ISO1042", "CAN")
 _INDUCTIVE_TOKENS = ("RELAY", "SOLENOID", "COIL", "VALVE", "INDUCTOR", "K1", "K2")
 _ESP32_STRAPPING_PINS = {"GPIO0", "GPIO2", "GPIO12", "GPIO15", "EN"}
@@ -178,11 +178,31 @@ def parse_kicad_pcb_to_netlist(pcb_path: Path) -> NetlistModel:
     return NetlistModel(components=components, nets=nets)
 
 
+def _is_direct_hv_source(comp: ComponentNode) -> bool:
+    """True if component can directly source/inject high-voltage bus power onto a net."""
+    ref_u = comp.ref.upper()
+    val_u = comp.value.upper()
+    if ref_u.startswith(("J", "P", "CN", "F", "K", "Q", "BT")):
+        return True
+    if ref_u.startswith("U") and not _is_mcu(comp):
+        # Non-MCU IC (regulator, power switch, driver) unless it is an opto/isolator/level-shifter
+        if not any(k in val_u for k in ("OPTO", "PC817", "TLP", "TXB", "BSS138", "ISO")):
+            return True
+    return False
+
+
+def _is_passive_conditioning(comp: ComponentNode) -> bool:
+    """True for passive divider/filter/clamp parts (R, C, D, TVS, ESD, FB)."""
+    ref_u = comp.ref.upper()
+    return ref_u.startswith(("R", "C", "D", "TVS", "ESD", "FB"))
+
+
 def lint_netlist(
     model: NetlistModel,
     profile: MissionProfile,
     *,
     stage: str = "evt",
+    op_spec: dict[str, object] | None = None,
 ) -> list[LinterFinding]:
     """Run Domain 15 Apple/Tier-1 static electrical checks on a NetlistModel."""
     policy = profile.policy_for_stage(stage)
@@ -192,6 +212,9 @@ def lint_netlist(
     findings: list[LinterFinding] = []
 
     # 1. Back-powering / direct high-voltage domain connected to 3.3V MCU pin
+    # Topological check: a net whose name mentions VBAT/12V/24V (e.g. ADC_VBAT_DIV)
+    # is NOT back-powering if it only connects the MCU pin to passive conditioning
+    # (resistor divider / RC filter / clamp) with NO direct HV power source on the net.
     for net_name, pins in model.nets.items():
         net_v = _infer_net_voltage_v(net_name)
         if net_v is None or net_v <= mcu_vdd + margin_v:
@@ -203,12 +226,25 @@ def lint_netlist(
         ]
         if not mcu_pins:
             continue
-        has_guard = any(
-            p.ref in model.components and _is_protection_or_level_shifter(model.components[p.ref])
+
+        other_comps = [
+            model.components[p.ref]
             for p in pins
-        )
-        # Direct power rail (12V/24V/5V) tied directly to an MCU pin is always P0
-        if not has_guard or net_v >= 12.0:
+            if p.ref in model.components and not _is_mcu(model.components[p.ref])
+        ]
+        has_direct_source = any(_is_direct_hv_source(c) for c in other_comps)
+        has_passive_divider_or_guard = any(_is_passive_conditioning(c) for c in other_comps)
+        has_guard = any(_is_protection_or_level_shifter(c) for c in other_comps)
+
+        # If the net has passive conditioning (e.g. resistor divider / clamp) AND
+        # NO direct HV source (connector, fuse, regulator, MOSFET, relay) on the
+        # same net, it is a conditioned/post-divider sense node, not direct HV.
+        if has_passive_divider_or_guard and not has_direct_source:
+            continue
+
+        # Direct HV rail tied directly to an MCU pin (either with a direct HV source
+        # on the same net, or an unguarded HV rail net with no conditioning at all).
+        if has_direct_source or not has_guard or net_v >= 12.0:
             refs = ", ".join(f"{p.ref}.{p.pin}" for p in mcu_pins)
             findings.append(
                 LinterFinding(
@@ -285,17 +321,43 @@ def lint_netlist(
                 )
             )
         if not has_term:
-            findings.append(
-                LinterFinding(
-                    severity="P1",
-                    gate="G4_NETLIST_LINTER",
-                    code="NET_CAN_NO_120R_TERM",
-                    message=f"CAN nets ({', '.join(sorted(can_nets))}) missing 120 Ohm termination resistor.",
-                    standard="D15 / ISO 11898-2 CAN Bus Integrity",
-                    blocking=False,
-                    location=", ".join(sorted(can_nets)),
-                )
+            can_term_cfg = (op_spec or {}).get("can_termination") if isinstance(op_spec, dict) else None
+            ext_mode = (
+                isinstance(can_term_cfg, dict)
+                and str(can_term_cfg.get("mode", "")).strip().lower() == "external"
             )
+            ext_reason = (
+                str(can_term_cfg.get("reason", "")).strip()
+                if isinstance(can_term_cfg, dict)
+                else ""
+            )
+            if ext_mode and len(ext_reason) >= 8:
+                findings.append(
+                    LinterFinding(
+                        severity="P2",
+                        gate="G4_NETLIST_LINTER",
+                        code="NET_CAN_EXTERNAL_TERM_DECLARED",
+                        message=(
+                            f"Terminacao externa declarada — verificar extremos do barramento "
+                            f"({', '.join(sorted(can_nets))}): {ext_reason}"
+                        ),
+                        standard="D15 / ISO 11898-2 CAN Bus Integrity (External Termination)",
+                        blocking=False,
+                        location=", ".join(sorted(can_nets)),
+                    )
+                )
+            else:
+                findings.append(
+                    LinterFinding(
+                        severity="P1",
+                        gate="G4_NETLIST_LINTER",
+                        code="NET_CAN_NO_120R_TERM",
+                        message=f"CAN nets ({', '.join(sorted(can_nets))}) missing 120 Ohm termination resistor.",
+                        standard="D15 / ISO 11898-2 CAN Bus Integrity",
+                        blocking=False,
+                        location=", ".join(sorted(can_nets)),
+                    )
+                )
 
     # 4. I2C pull-up check (SDA / SCL)
     for net_name, pins in model.nets.items():

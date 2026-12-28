@@ -6,7 +6,6 @@ import argparse
 import importlib.metadata
 import json
 import shutil
-import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,6 +14,7 @@ from mma_pcb_engine import __version__
 from mma_pcb_engine.auditor import run_board_audit
 from mma_pcb_engine.em_si_gate import detect_em_binary
 from mma_pcb_engine.exit_codes import ExitCode
+from mma_pcb_engine.fix_safe import run_fix_safe
 from mma_pcb_engine.hw_contract_codegen import generate_c_header_from_contract
 from mma_pcb_engine.kicad_gate import find_kicad_cli, run_kicad_gate
 from mma_pcb_engine.memory_telemetry import suggest_profile_from_memory
@@ -93,6 +93,37 @@ def build_parser() -> argparse.ArgumentParser:
             "(e.g. '100nF/16V'). Repeatable. Lets Gate G7 resolve ratings when the "
             "board BOM only carries capacitance."
         ),
+    )
+    mode_grp = p_audit.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--audit-only",
+        action="store_true",
+        default=True,
+        help="100%% read-only audit mode (default). Never modifies any board file.",
+    )
+    mode_grp.add_argument(
+        "--fix-safe",
+        action="store_true",
+        default=False,
+        help="Transactional fix mode with snapshot, post-edit audit, automatic rollback, and anti-loop circuit breaker.",
+    )
+    p_audit.add_argument(
+        "--with-thermal",
+        action="store_true",
+        default=False,
+        help="Run optional 2D finite-difference electrothermal & IR-drop report.",
+    )
+    p_audit.add_argument(
+        "--with-pof",
+        action="store_true",
+        default=False,
+        help="Run optional Physics of Failure (Engelmaier/IPC-9701 + ISO 16750-3) report.",
+    )
+    p_audit.add_argument(
+        "--with-tier1",
+        action="store_true",
+        default=False,
+        help="Shortcut enabling --with-thermal, --with-pof, and OpenEMS differential-pair check.",
     )
 
     p_render = sub.add_parser("render", help="Export .STEP + 3 high-res 1920x1080 PNG renders.")
@@ -184,29 +215,46 @@ def run_doctor() -> tuple[dict[str, object], int]:
             "kicad-cli": {
                 "found": kicad_path is not None,
                 "path": kicad_path,
-                "required_for": "gate, audit (G1 ERC/DRC), render",
+                "required_for": "gate, audit (G1 ERC/DRC, G10 IPC-D-356A), fab, render",
+                "install_hint_windows": "winget install --id KiCad.KiCad",
+                "install_hint_linux": "sudo apt-get install kicad",
+            },
+            "java": {
+                "found": shutil.which("java") is not None,
+                "path": shutil.which("java"),
+                "required_for": "FreeRouting headless autorouter (optional)",
+                "install_hint_windows": "winget install --id EclipseAdoptium.Temurin.21.JDK",
+                "install_hint_linux": "sudo apt-get install openjdk-21-jre-headless",
             },
             "kikit": {
                 "found": kikit_path is not None,
                 "path": kikit_path,
-                "required_for": "fab panelization (optional)",
+                "required_for": "fab panelization (optional; native kicad-cli fallback active)",
+                "install_hint_windows": "pip install kikit",
+                "install_hint_linux": "pip install kikit",
             },
             "kibot": {
                 "found": kibot_path is not None,
                 "path": kibot_path,
-                "required_for": "fab gerber/BOM automation (optional)",
+                "required_for": "fab gerber/BOM automation (optional; native kicad-cli fallback active)",
+                "install_hint_windows": "pip install kibot",
+                "install_hint_linux": "pip install kibot",
             },
             "spice": {
                 "found": spice_path is not None,
                 "backend": spice_backend,
                 "path": spice_path,
                 "required_for": "G8 SPICE corner simulation (fallback: analytical_8corner)",
+                "install_hint_windows": "winget install --id AnalogDevices.LTspice (or ngspice)",
+                "install_hint_linux": "sudo apt-get install ngspice",
             },
             "openems_gerber2ems": {
                 "found": em_path is not None,
                 "backend": em_backend,
                 "path": em_path,
                 "required_for": "G9 3D EM simulation (fallback: analytical_ipc2141)",
+                "install_hint_windows": "https://docs.openems.de/python/install.html",
+                "install_hint_linux": "pip install gerber2ems && sudo apt-get install openems",
             },
         },
     }
@@ -265,6 +313,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(report.exit_code)
 
     if args.command == "audit":
+        if getattr(args, "fix_safe", False):
+            try:
+                fix_res = run_fix_safe(
+                    args.board_dir,
+                    profile_name=args.profile,
+                    stage=args.stage,
+                    out_dir=args.out_dir,
+                    current_map_path=args.current_map,
+                    op_spec_path=args.op_spec,
+                    reference_bom_paths=args.reference_bom,
+                )
+            except ProfileValidationError as exc:
+                print(f"[FAIL] {exc}")
+                return int(ExitCode.ERR_INVALID_PROFILE_OR_STAGE)
+
+            print(
+                json.dumps(
+                    {
+                        "mode": "fix-safe",
+                        "status": fix_res.status,
+                        "iterations": fix_res.iterations,
+                        "initial_p0": fix_res.initial_p0,
+                        "final_p0": fix_res.final_p0,
+                        "auto_fixed_count": len(fix_res.auto_fixed),
+                        "rolled_back_count": len(fix_res.rolled_back),
+                        "manual_required_count": len(fix_res.manual_required),
+                        "verdict": fix_res.final_audit.verdict,
+                        "exit_code": int(fix_res.final_audit.exit_code),
+                        "gate_statuses": fix_res.final_audit.gate_statuses,
+                        "fix_safe_report_json": fix_res.report_json_path,
+                        "fix_safe_report_md": fix_res.report_md_path,
+                    },
+                    indent=2,
+                )
+            )
+            return int(fix_res.final_audit.exit_code)
+
         try:
             result = run_board_audit(
                 args.board_dir,
@@ -279,21 +364,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[FAIL] {exc}")
             return int(ExitCode.ERR_INVALID_PROFILE_OR_STAGE)
 
-        print(
-            json.dumps(
-                {
-                    "verdict": result.verdict,
-                    "exit_code": int(result.exit_code),
-                    "exit_code_name": result.exit_code.name,
-                    "readiness_score": result.readiness_score,
-                    "findings_count": len(result.findings),
-                    "report_json": result.report_json_path,
-                    "report_md": result.report_md_path,
-                    "hw_contract": result.hw_contract_path,
-                },
-                indent=2,
+        extra_reports: dict[str, object] = {}
+        out_root = args.out_dir if args.out_dir is not None else (args.board_dir / "audit_out")
+        if getattr(args, "with_thermal", False) or getattr(args, "with_tier1", False):
+            from mma_pcb_engine.experimental_tier1 import generate_thermal_2d_report
+
+            extra_reports["thermal_2d"] = generate_thermal_2d_report(
+                args.board_dir, out_root, current_map_path=args.current_map
             )
-        )
+        if getattr(args, "with_pof", False) or getattr(args, "with_tier1", False):
+            from mma_pcb_engine.experimental_tier1 import generate_pof_report
+
+            extra_reports["pof_reliability"] = generate_pof_report(args.board_dir, out_root)
+        if getattr(args, "with_tier1", False):
+            from dataclasses import asdict as _asdict
+
+            from mma_pcb_engine.experimental_tier1 import run_experimental_em_diff
+
+            extra_reports["em_diff_openems"] = _asdict(run_experimental_em_diff())
+
+        summary_payload: dict[str, object] = {
+            "mode": "audit-only",
+            "verdict": result.verdict,
+            "exit_code": int(result.exit_code),
+            "exit_code_name": result.exit_code.name,
+            "readiness_score": result.readiness_score,
+            "findings_count": len(result.findings),
+            "gate_statuses": result.gate_statuses,
+            "report_json": result.report_json_path,
+            "report_md": result.report_md_path,
+            "hw_contract": result.hw_contract_path,
+        }
+        if extra_reports:
+            summary_payload["tier1_reports"] = extra_reports
+        print(json.dumps(summary_payload, indent=2))
         return int(result.exit_code)
 
     if args.command == "render":
@@ -318,12 +422,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(report.exit_code)
 
     if args.command == "fab":
-        fab_script = Path(__file__).resolve().parents[2] / "manufacturing" / "run_fab_pipeline.py"
-        cmd = [sys.executable, str(fab_script), str(args.pcb), "--out", str(args.out)]
-        if args.dry_run:
-            cmd.append("--dry-run")
-        res = subprocess.run(cmd, check=False)
-        return res.returncode
+        from mma_pcb_engine.fab_pipeline import run_fab_pipeline
+
+        return run_fab_pipeline(
+            args.pcb.resolve(),
+            args.out.resolve(),
+            dry_run=args.dry_run,
+        )
 
     return 1
 

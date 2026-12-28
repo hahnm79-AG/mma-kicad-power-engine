@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -205,7 +204,7 @@ def run_kicad_gate(
     pcb_path: str | Path,
     sch_path: str | Path | None = None,
     kicad_cli: str | None = None,
-    timeout_s: float = 120.0,
+    timeout_s: float | None = None,
     stage: str = "evt",
     allow_warnings: bool | None = None,
     allow_exclusions: bool = False,
@@ -282,7 +281,9 @@ def run_kicad_gate(
             out_root = Path(evidence_dir).resolve() if evidence_dir is not None else Path(tmp_dir)
             out_root.mkdir(parents=True, exist_ok=True)
             drc_json = out_root / "drc.json"
-            drc_proc = subprocess.run(
+            from mma_pcb_engine.safe_runner import run_command_safe
+
+            drc_proc = run_command_safe(
                 [
                     cli,
                     "pcb",
@@ -295,10 +296,9 @@ def run_kicad_gate(
                     str(drc_json),
                     str(pcb),
                 ],
-                check=False,
-                timeout=timeout_s,
-                capture_output=True,
-                text=True,
+                step_name=f"kicad-cli drc ({pcb.name})",
+                hang_timeout_s=timeout_s,
+                watch_paths=(drc_json,),
             )
             if drc_proc.returncode != 0 or not drc_json.exists():
                 detail = (
@@ -382,7 +382,9 @@ def run_kicad_gate(
         drc_json = out_root / "drc.json"
         erc_json = out_root / "erc.json"
 
-        erc_proc = subprocess.run(
+        from mma_pcb_engine.safe_runner import run_command_safe
+
+        erc_proc = run_command_safe(
             [
                 cli,
                 "sch",
@@ -394,10 +396,9 @@ def run_kicad_gate(
                 str(erc_json),
                 str(sch),
             ],
-            check=False,
-            timeout=timeout_s,
-            capture_output=True,
-            text=True,
+            step_name=f"kicad-cli erc ({sch.name})",
+            hang_timeout_s=timeout_s,
+            watch_paths=(erc_json,),
         )
         if erc_proc.returncode != 0 or not erc_json.exists():
             detail = (
@@ -418,7 +419,7 @@ def run_kicad_gate(
                 error_detail=detail,
             )
 
-        drc_proc = subprocess.run(
+        drc_proc = run_command_safe(
             [
                 cli,
                 "pcb",
@@ -432,10 +433,9 @@ def run_kicad_gate(
                 str(drc_json),
                 str(pcb),
             ],
-            check=False,
-            timeout=timeout_s,
-            capture_output=True,
-            text=True,
+            step_name=f"kicad-cli drc ({pcb.name})",
+            hang_timeout_s=timeout_s,
+            watch_paths=(drc_json,),
         )
         if drc_proc.returncode != 0 or not drc_json.exists():
             detail = (

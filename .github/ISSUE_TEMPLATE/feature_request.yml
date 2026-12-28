@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a new gate, standard check, or Tier-1 capability
+title: "[FEAT]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: What engineering check or automation would you like to add?
+    validations:
+      required: true
+  - type: textarea
+    id: standard
+    attributes:
+      label: Applicable Standard / Reference
+      placeholder: "IPC-2152 / IPC-6012 Class 3 / ISO 16750-2 / NASA EEE-INST-002"
+    validations:
+      required: false

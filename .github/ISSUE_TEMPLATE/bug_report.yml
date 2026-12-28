@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug, false positive, or crash in mma-kicad-power-engine
+title: "[BUG]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      placeholder: "Windows 11 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Python & KiCad Versions
+      placeholder: "Python 3.13 / KiCad 10.0.9"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command Executed
+      placeholder: "mma-pcb audit --audit-only --board-dir ..."
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `mma-pcb doctor`
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Audit Report / Error Output
+      description: Paste the relevant gate output or traceback (remove private company data if needed).
+    validations:
+      required: true
