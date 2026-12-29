@@ -242,22 +242,20 @@ def run_kicad_gate(
                 json.dumps(lvs_report_to_dict(lvs_rep), indent=2) + "\n",
                 encoding="utf-8",
             )
-        if not lvs_rep.passed:
-            return GateReport(
-                pcb_path=str(pcb),
-                sch_path=None,
-                net_path=str(net),
-                lvs_mode=True,
-                lvs_mismatches=len(lvs_rep.mismatches),
-                erc_errors=0,
-                erc_warnings=0,
-                drc_violations=len(lvs_rep.mismatches),
-                drc_unconnected=0,
-                passed=False,
-                summary=f"FAIL [stage={stage.lower()}] ({lvs_rep.summary})",
-                exit_code=ExitCode.FAIL_DRC_OR_PARITY,
-                error_detail=lvs_rep.mismatches[0].message if lvs_rep.mismatches else lvs_rep.summary,
-            )
+        # NOTE: a failing LVS must NOT short-circuit the DRC.
+        #
+        # This branch used to `return` here with `drc_unconnected=0` and
+        # `drc_warnings` left at its default of 0, *without ever running
+        # kicad-cli*. Those zeros were placeholders, not measurements, yet they
+        # were reported exactly like measured values. On the Combine_RetroFit
+        # PMU boards that masked a real 22 and 35 unconnected items (plus 36
+        # and 19 warnings) behind an apparent "DRC 0/0/0/0", which in turn made
+        # a stale FROZEN record look valid.
+        #
+        # Fail-closed means reporting *more* truth, not less: the LVS verdict
+        # is remembered and still fails the gate below, but the DRC now always
+        # runs so its counts are real.
+        lvs_failed = not lvs_rep.passed
 
         try:
             cli = find_kicad_cli(kicad_cli)
@@ -339,25 +337,36 @@ def run_kicad_gate(
                 drc_json_path=str(drc_json) if evidence_dir else None,
                 erc_json_path=None,
             )
+            # O LVS reprovado continua reprovando o portao — mas agora ao lado
+            # de contagens de DRC REAIS, medidas, em vez de zeros placeholder.
             return GateReport(
                 pcb_path=base_rep.pcb_path,
                 sch_path=None,
                 net_path=str(net),
                 lvs_mode=True,
-                lvs_mismatches=0,
+                lvs_mismatches=len(lvs_rep.mismatches),
                 erc_errors=0,
                 erc_warnings=0,
                 erc_exclusions=0,
-                drc_violations=base_rep.drc_violations,
+                drc_violations=base_rep.drc_violations + (
+                    len(lvs_rep.mismatches) if lvs_failed else 0
+                ),
                 drc_warnings=base_rep.drc_warnings,
                 drc_unconnected=base_rep.drc_unconnected,
                 drc_exclusions=base_rep.drc_exclusions,
-                passed=base_rep.passed,
+                passed=base_rep.passed and not lvs_failed,
                 summary=f"{base_rep.summary} | {lvs_rep.summary}",
-                exit_code=base_rep.exit_code,
+                exit_code=(
+                    ExitCode.FAIL_DRC_OR_PARITY if lvs_failed else base_rep.exit_code
+                ),
                 missing_schematic=False,
                 drc_json_path=base_rep.drc_json_path,
                 erc_json_path=None,
+                error_detail=(
+                    lvs_rep.mismatches[0].message
+                    if lvs_failed and lvs_rep.mismatches
+                    else None
+                ),
             )
 
     try:
