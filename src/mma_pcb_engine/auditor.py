@@ -611,7 +611,19 @@ def run_board_audit(
         exit_code = ExitCode.FAIL_DERATING_PVT
 
     # Gate G8: 8-Corner PVT & SPICE Verification
-    g8_summary = run_spice_pvt_gate(profile, stage=stage_norm, op_spec=merged_op_spec or None)
+    # Restrict the power-switch thermal check to parts on this board and feed it the
+    # real per-net currents, so a shared op_spec cannot forge a thermal overload on a
+    # part the board does not carry, nor on a hardcoded worst-case current.
+    _g8_present: dict[str, str] = {
+        ref: val for ref, (val, _fp) in _pcb_components.items()
+    }
+    g8_summary = run_spice_pvt_gate(
+        profile,
+        stage=stage_norm,
+        op_spec=merged_op_spec or None,
+        present_components=_g8_present or None,
+        current_map=merged_currents or None,
+    )
     coverage["G8_SPICE_PVT"] = {
         "items_checked": int(g8_summary.corners_evaluated),
         "coverage_details": {
