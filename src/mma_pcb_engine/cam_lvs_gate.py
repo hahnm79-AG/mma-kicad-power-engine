@@ -71,10 +71,9 @@ def _find_zone_token(text: str, pos: int) -> int:
     FALSE-POSITIVE FIX: a plain ``text.find("(zone", pos)`` also matches
     ``(zone_connect N)``, which is a *pad* attribute, not a copper zone. Those
     blocks carry no ``(net_name ...)`` and no ``(filled_polygon ...)``, so each
-    one was reported as an unfilled zone named ``zone_<idx>``. On the
-    Combine_RetroFit boards that produced exactly 7 phantom P0 findings (3 on
-    the CCU, 1 on each of the other four boards) while every real copper zone
-    was in fact filled.
+    one was reported as an unfilled zone named ``zone_<idx>``. On real multi-board
+    projects this produced phantom P0 findings (one per pad ``zone_connect`` token)
+    while every genuine copper zone was in fact filled.
 
     A genuine zone token is ``(zone`` followed by whitespace; ``(zone_connect``
     is followed by ``_``. Matching on the token boundary keeps the check just

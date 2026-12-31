@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -170,13 +171,59 @@ def _eight_corners(
     return corners
 
 
+def _switch_is_present(fet: dict[str, Any], present_components: Mapping[str, str]) -> bool:
+    """A power switch is evaluated only if the board's netlist actually contains it.
+
+    Matches by MPN token so a logical op_spec ``ref`` like ``HS-DUAL-A_CH`` is tied to
+    a netlist component whose value is ``HS-DUAL-A``. Prevents a stale/shared op_spec
+    from flagging a thermal overload on a part the board does not actually contain.
+    """
+    explicit = fet.get("mpn")
+    token = str(explicit if explicit else fet.get("ref", "")).upper()
+    # Logical names carry a role suffix after '_': keep the MPN head (HS-DUAL-A_CH -> HS-DUAL-A)
+    mpn_head = token.split("_")[0]
+    if not mpn_head:
+        return False
+    for ref, val in present_components.items():
+        hay_val = (val or "").upper()
+        if mpn_head in hay_val or token in ref.upper():
+            return True
+    return False
+
+
+def _switch_current_a(fet: dict[str, Any], current_map: Mapping[str, float] | None) -> float:
+    """Real RMS current for a switch, read from current_map when the switch declares
+    the net(s) it drives (``current_net`` / ``current_nets``); else its op_spec i_rms_a.
+
+    Using the measured per-channel current instead of a hardcoded worst case stops a
+    generic over-pessimistic value (e.g. 6 A) from forging an identical Tj on every board.
+    """
+    i_rms = float(fet.get("i_rms_a", 0.0))
+    nets = fet.get("current_nets")
+    if not nets and fet.get("current_net"):
+        nets = [fet["current_net"]]
+    if current_map and nets:
+        found = [float(current_map[n]) for n in nets if n in current_map]
+        if found:
+            return max(found)
+    return i_rms
+
+
 def run_spice_pvt_gate(
     profile: MissionProfile,
     *,
     stage: str = "evt",
     op_spec: dict[str, Any] | None = None,
+    present_components: Mapping[str, str] | None = None,
+    current_map: Mapping[str, float] | None = None,
 ) -> SpicePvtSummary:
-    """Execute 8-corner PVT / SPICE verification on ADC dividers, MOSFETs, and MLCCs."""
+    """Execute 8-corner PVT / SPICE verification on ADC dividers, MOSFETs, and MLCCs.
+
+    ``present_components`` (netlist ref -> value) restricts the power-switch thermal
+    check to parts actually on the board; when ``None`` every switch is evaluated
+    (back-compatible). ``current_map`` (net -> amps) supplies the real RMS current for
+    switches that declare their driven net(s).
+    """
     backend, spice_bin = detect_spice_binary()
     findings: list[SpicePvtFinding] = []
     stage_norm = stage.strip().lower()
@@ -242,7 +289,11 @@ def run_spice_pvt_gate(
     # 2. Power MOSFET Rds(on) thermal runaway corner (T_max)
     for fet in op_spec.get("power_switches", []):
         name = str(fet.get("ref", "Q_SW"))
-        i_rms = float(fet.get("i_rms_a", 0.0))
+        # Skip switches that are not physically on this board (kills false positives
+        # from a stale/shared op_spec). None => evaluate all (back-compatible).
+        if present_components is not None and not _switch_is_present(fet, present_components):
+            continue
+        i_rms = _switch_current_a(fet, current_map)
         rds_25 = float(fet.get("rds_on_25c_ohm", 0.01))
         tempco = float(fet.get("rds_tempco_per_c", 0.006))
         r_theta_ja = float(fet.get("r_theta_ja_c_per_w", 40.0))

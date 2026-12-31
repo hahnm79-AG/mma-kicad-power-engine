@@ -89,6 +89,59 @@ def test_mutant_spice_pvt_adc_overvoltage() -> None:
     assert any(f.code == "PVT_ADC_OVERVOLTAGE" and f.blocking for f in summary.findings)
 
 
+# Synthetic fixtures only — no proprietary part numbers or net names.
+_HS_DUAL_SW = {
+    "ref": "HS-DUAL-A_CH",
+    "mpn": "HS-DUAL-A",
+    "i_rms_a": 6.0,
+    "rds_on_25c_ohm": 0.032,
+    "rds_tempco_per_c": 0.005,
+    "r_theta_ja_c_per_w": 30.0,
+    "tj_max_c": 125.0,
+    "current_nets": ["LOADNET0"],
+}
+
+
+def test_g8_skips_power_switch_absent_from_netlist() -> None:
+    """A switch not on this board MUST NOT be thermally evaluated (no false positive).
+
+    A board whose high-side is a different device must not inherit a thermal overload
+    from a switch that a shared/stale op_spec lists but the netlist does not contain.
+    """
+    profile = load_profile("agro_automotive_class3")
+    present = {"U7": "PFET-HS-GEN", "Q1": "NFET-REVPOL-GEN"}  # HS-DUAL-A not on this board
+    summary = run_spice_pvt_gate(
+        profile,
+        stage="dvt",
+        op_spec={"power_switches": [_HS_DUAL_SW]},
+        present_components=present,
+    )
+    assert not any(f.code == "PVT_MOSFET_THERMAL_OVERLOAD" for f in summary.findings)
+
+
+def test_g8_uses_real_current_from_current_map() -> None:
+    """A hardcoded worst-case current overloads the switch; the real current from current_map keeps Tj in range."""
+    profile = load_profile("agro_automotive_class3")
+    present = {"U10": "HS-DUAL-A"}  # the part IS on this board
+
+    hot = run_spice_pvt_gate(
+        profile,
+        stage="dvt",
+        op_spec={"power_switches": [_HS_DUAL_SW]},
+        present_components=present,
+    )
+    assert any(f.code == "PVT_MOSFET_THERMAL_OVERLOAD" for f in hot.findings)
+
+    ok = run_spice_pvt_gate(
+        profile,
+        stage="dvt",
+        op_spec={"power_switches": [_HS_DUAL_SW]},
+        present_components=present,
+        current_map={"LOADNET0": 4.5},
+    )
+    assert not any(f.code == "PVT_MOSFET_THERMAL_OVERLOAD" for f in ok.findings)
+
+
 def test_mutant_diff_pair_skew_and_impedance(tmp_path: Path) -> None:
     """CAN diff pair with excessive length skew and wide impedance mismatch MUST fail G9."""
     profile = load_profile("agro_automotive_class3")
@@ -155,7 +208,7 @@ _KICAD10_BOARD = """(kicad_pcb
 \t(generator_version "10.0")
 \t(net "")
 \t(net "GND")
-\t(net "SOL_OUT0")
+\t(net "LOADNET0")
 \t(footprint "Resistor_SMD:R_0805_2012Metric"
 \t\t(at 20 20)
 \t\t(property "Reference" "R1")
@@ -164,7 +217,7 @@ _KICAD10_BOARD = """(kicad_pcb
 \t\t\t(at -1 0)
 \t\t\t(size 1.0 1.4)
 \t\t\t(layers "F.Cu" "F.Paste" "F.Mask")
-\t\t\t(net "SOL_OUT0")
+\t\t\t(net "LOADNET0")
 \t\t)
 \t\t(pad "2" smd roundrect
 \t\t\t(at 1 0)
@@ -178,7 +231,7 @@ _KICAD10_BOARD = """(kicad_pcb
 \t\t(end 30 10)
 \t\t(width 0.6)
 \t\t(layer "F.Cu")
-\t\t(net "SOL_OUT0")
+\t\t(net "LOADNET0")
 \t)
 \t(segment
 \t\t(start 10 12)
@@ -206,13 +259,13 @@ def test_kicad10_named_nets_produce_real_coverage(tmp_path: Path) -> None:
 
     widths = extract_pcb_net_min_widths_mm(pcb)
     assert widths, "KiCad 10 segments must be parsed, not silently skipped"
-    assert "SOL_OUT0" in widths
-    assert widths["SOL_OUT0"][0] == pytest.approx(0.6)
+    assert "LOADNET0" in widths
+    assert widths["LOADNET0"][0] == pytest.approx(0.6)
 
     model = parse_kicad_pcb_to_netlist(pcb)
     assert model.components, "footprints must parse"
     assert model.nets, "KiCad 10 pad nets must parse, not silently resolve to zero nets"
-    assert {p.ref for p in model.nets["SOL_OUT0"]} == {"R1"}
+    assert {p.ref for p in model.nets["LOADNET0"]} == {"R1"}
 
 
 def test_blind_spot_is_reported_when_a_mandatory_gate_inspects_nothing(
@@ -246,7 +299,7 @@ def test_blind_spot_is_reported_when_a_mandatory_gate_inspects_nothing(
         profile_name="agro_automotive_class3",
         stage="dvt",
         out_dir=tmp_path / "out",
-        current_map={"SOL_OUT0": 10.0},
+        current_map={"LOADNET0": 10.0},
     )
 
     blind = [f for f in result.findings if f.code == "AUDIT_BLIND_SPOT"]

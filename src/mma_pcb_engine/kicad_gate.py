@@ -247,10 +247,9 @@ def run_kicad_gate(
         # This branch used to `return` here with `drc_unconnected=0` and
         # `drc_warnings` left at its default of 0, *without ever running
         # kicad-cli*. Those zeros were placeholders, not measurements, yet they
-        # were reported exactly like measured values. On the Combine_RetroFit
-        # PMU boards that masked a real 22 and 35 unconnected items (plus 36
-        # and 19 warnings) behind an apparent "DRC 0/0/0/0", which in turn made
-        # a stale FROZEN record look valid.
+        # were reported exactly like measured values. On real boards this
+        # masked genuine unconnected items and DRC warnings behind an apparent
+        # "DRC 0/0/0/0", which in turn made a stale FROZEN record look valid.
         #
         # Fail-closed means reporting *more* truth, not less: the LVS verdict
         # is remembered and still fails the gate below, but the DRC now always
