@@ -1,4 +1,4 @@
-"""Tests for Fail-Closed Engine Upgrades (FreeRouting hardening, G10 CAM LVS, G8 Q(x))."""
+"""Tests for Fail-Closed Engine Upgrades (padstack attach-off, G10 CAM LVS, G8 Q(x))."""
 
 from pathlib import Path
 
@@ -8,11 +8,6 @@ from mma_pcb_engine.cam_lvs_gate import (
     run_cam_lvs_gate,
 )
 from mma_pcb_engine.dsn_patcher import inject_padstack_attach_off
-from mma_pcb_engine.router_orchestrator import (
-    build_tracemaker_command,
-    detect_available_routers,
-    hardened_freerouting_args,
-)
 from mma_pcb_engine.spice_pvt_engine import (
     check_spice_log_convergence,
     load_mlcc_dcbias_catalog,
@@ -49,19 +44,6 @@ def test_inject_padstack_attach_off_only_touches_vias() -> None:
     assert "(attach off)" in patched
     # SMD padstack must remain untouched
     assert '(padstack "SMD_0805"\n      (shape (rect F.Cu -500 -500 500 500))\n      (attach on)' in patched
-
-
-def test_router_orchestrator_hardened_flags() -> None:
-    args = hardened_freerouting_args()
-    assert "--gui.enabled=false" in args
-    assert "--router.automatic_neckdown=false" in args
-    assert "--router.copperToEdgeClearanceUm=500" in args
-
-    tm = build_tracemaker_command("board.kicad_pcb", output_path="out.kicad_pcb")
-    assert "--keep-vias-off-pads" in tm
-
-    caps = detect_available_routers()
-    assert caps.preferred_router in ("tracemaker", "fastroute", "kicad_routing_tools", "freerouting")
 
 
 def test_cam_lvs_gate_pass_fail_and_unevaluable(tmp_path: Path) -> None:

@@ -65,6 +65,32 @@ def parse_ipcd356_nets(ipcd356_path: str | Path) -> dict[str, set[tuple[str, str
     return nets
 
 
+def _find_zone_token(text: str, pos: int) -> int:
+    """Index of the next real ``(zone`` s-expression token, or -1.
+
+    FALSE-POSITIVE FIX: a plain ``text.find("(zone", pos)`` also matches
+    ``(zone_connect N)``, which is a *pad* attribute, not a copper zone. Those
+    blocks carry no ``(net_name ...)`` and no ``(filled_polygon ...)``, so each
+    one was reported as an unfilled zone named ``zone_<idx>``. On the
+    Combine_RetroFit boards that produced exactly 7 phantom P0 findings (3 on
+    the CCU, 1 on each of the other four boards) while every real copper zone
+    was in fact filled.
+
+    A genuine zone token is ``(zone`` followed by whitespace; ``(zone_connect``
+    is followed by ``_``. Matching on the token boundary keeps the check just
+    as strict for real zones and removes only the phantoms.
+    """
+    n = len(text)
+    while True:
+        start = text.find("(zone", pos)
+        if start == -1:
+            return -1
+        after = start + len("(zone")
+        if after >= n or text[after].isspace():
+            return start
+        pos = after
+
+
 def check_copper_zones_filled(pcb_path: str | Path) -> list[CamLvsFinding]:
     """Fail-closed check that every non-keepout copper zone has a ``filled_polygon``.
 
@@ -78,7 +104,7 @@ def check_copper_zones_filled(pcb_path: str | Path) -> list[CamLvsFinding]:
     zone_idx = 0
 
     while True:
-        start = text.find("(zone", pos)
+        start = _find_zone_token(text, pos)
         if start == -1:
             break
         depth = 0

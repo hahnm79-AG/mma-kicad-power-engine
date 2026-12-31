@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import ClassVar
 
@@ -17,6 +18,10 @@ from mma_pcb_engine.profile_loader import load_profile
 from mma_pcb_engine.spice_pvt_engine import run_spice_pvt_gate
 
 
+@pytest.mark.skipif(
+    shutil.which("kicad-cli") is None,
+    reason="LVS gate requires kicad-cli in PATH (absent on this runner)",
+)
 def test_mutant_skidl_lvs_pin_mismatch(tmp_path: Path) -> None:
     """Sabotaged pin/net mismatch between .net and .kicad_pcb MUST fail with FAIL_DRC_OR_PARITY."""
     net_file = tmp_path / "board.net"

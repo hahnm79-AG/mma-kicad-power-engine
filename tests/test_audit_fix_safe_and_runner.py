@@ -7,6 +7,8 @@ import shutil
 import sys
 from pathlib import Path
 
+import pytest
+
 from mma_pcb_engine.auditor import (
     ALL_GATE_NAMES,
     AuditFinding,
@@ -28,6 +30,10 @@ def _dir_hashes(folder: Path) -> dict[str, str]:
     return out
 
 
+@pytest.mark.skipif(
+    shutil.which("kicad-cli") is None,
+    reason="requer kicad-cli no PATH para G1 ERC/DRC (ausente no runner de CI)",
+)
 def test_demo_board_passes_all_g1_g10_and_is_strictly_read_only(tmp_path: Path) -> None:
     """Good demo board passes G1-G10 in --audit-only and zero files are mutated (SHA-256)."""
     before = _dir_hashes(DEMO_DIR)
