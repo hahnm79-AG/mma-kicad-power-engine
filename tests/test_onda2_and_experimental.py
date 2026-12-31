@@ -75,7 +75,8 @@ def test_doctor_reports_install_hints_and_profiles() -> None:
     assert isinstance(ext, dict)
     assert "install_hint_windows" in ext["kicad-cli"]
     assert "install_hint_linux" in ext["kicad-cli"]
-    assert "java" in ext
+    assert "java" not in ext  # FreeRouting removido do engine (2026-12-31)
+    assert "kikit" in ext
 
 
 def test_experimental_electrothermal_matches_ipc2152() -> None:

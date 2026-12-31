@@ -184,11 +184,12 @@ def _is_direct_hv_source(comp: ComponentNode) -> bool:
     val_u = comp.value.upper()
     if ref_u.startswith(("J", "P", "CN", "F", "K", "Q", "BT")):
         return True
-    if ref_u.startswith("U") and not _is_mcu(comp):
-        # Non-MCU IC (regulator, power switch, driver) unless it is an opto/isolator/level-shifter
-        if not any(k in val_u for k in ("OPTO", "PC817", "TLP", "TXB", "BSS138", "ISO")):
-            return True
-    return False
+    # Non-MCU IC (regulator, power switch, driver) unless it is an opto/isolator/level-shifter
+    return (
+        ref_u.startswith("U")
+        and not _is_mcu(comp)
+        and not any(k in val_u for k in ("OPTO", "PC817", "TLP", "TXB", "BSS138", "ISO"))
+    )
 
 
 def _is_passive_conditioning(comp: ComponentNode) -> bool:

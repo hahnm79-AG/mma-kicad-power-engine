@@ -219,13 +219,6 @@ def run_doctor() -> tuple[dict[str, object], int]:
                 "install_hint_windows": "winget install --id KiCad.KiCad",
                 "install_hint_linux": "sudo apt-get install kicad",
             },
-            "java": {
-                "found": shutil.which("java") is not None,
-                "path": shutil.which("java"),
-                "required_for": "FreeRouting headless autorouter (optional)",
-                "install_hint_windows": "winget install --id EclipseAdoptium.Temurin.21.JDK",
-                "install_hint_linux": "sudo apt-get install openjdk-21-jre-headless",
-            },
             "kikit": {
                 "found": kikit_path is not None,
                 "path": kikit_path,
