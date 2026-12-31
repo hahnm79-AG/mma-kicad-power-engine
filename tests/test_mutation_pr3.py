@@ -89,6 +89,58 @@ def test_mutant_spice_pvt_adc_overvoltage() -> None:
     assert any(f.code == "PVT_ADC_OVERVOLTAGE" and f.blocking for f in summary.findings)
 
 
+_BTT6030_SW = {
+    "ref": "BTT6030-2EKA_CH",
+    "mpn": "BTT6030-2EKA",
+    "i_rms_a": 6.0,
+    "rds_on_25c_ohm": 0.032,
+    "rds_tempco_per_c": 0.005,
+    "r_theta_ja_c_per_w": 30.0,
+    "tj_max_c": 125.0,
+    "current_nets": ["SOL_OUT0"],
+}
+
+
+def test_g8_skips_power_switch_absent_from_netlist() -> None:
+    """A switch not on this board MUST NOT be thermally evaluated (no false positive).
+
+    Reproduces the real bug: a CCU (high-side = DMP10H400SE) sharing an op_spec that
+    lists a BTT6030 must not inherit a BTT6030 thermal overload.
+    """
+    profile = load_profile("agro_automotive_class3")
+    present = {"U7": "DMP10H400SE", "Q1": "IPD50N10S3L"}  # no BTT6030 on this board
+    summary = run_spice_pvt_gate(
+        profile,
+        stage="dvt",
+        op_spec={"power_switches": [_BTT6030_SW]},
+        present_components=present,
+    )
+    assert not any(f.code == "PVT_MOSFET_THERMAL_OVERLOAD" for f in summary.findings)
+
+
+def test_g8_uses_real_current_from_current_map() -> None:
+    """Hardcoded 6 A overloads the BTT6030; the real 4.5 A from current_map keeps Tj in range."""
+    profile = load_profile("agro_automotive_class3")
+    present = {"U10": "BTT6030-2EKA"}  # the part IS on this board
+
+    hot = run_spice_pvt_gate(
+        profile,
+        stage="dvt",
+        op_spec={"power_switches": [_BTT6030_SW]},
+        present_components=present,
+    )
+    assert any(f.code == "PVT_MOSFET_THERMAL_OVERLOAD" for f in hot.findings)
+
+    ok = run_spice_pvt_gate(
+        profile,
+        stage="dvt",
+        op_spec={"power_switches": [_BTT6030_SW]},
+        present_components=present,
+        current_map={"SOL_OUT0": 4.5},
+    )
+    assert not any(f.code == "PVT_MOSFET_THERMAL_OVERLOAD" for f in ok.findings)
+
+
 def test_mutant_diff_pair_skew_and_impedance(tmp_path: Path) -> None:
     """CAN diff pair with excessive length skew and wide impedance mismatch MUST fail G9."""
     profile = load_profile("agro_automotive_class3")
